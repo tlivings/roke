@@ -26,7 +26,9 @@ flushes at each moment recovery can depend on and names it:
 
 Which reasons commit is the session log's commit policy, below; the loop only names them. A
 request's admission, a re-run's `attempt` and a settlement the host writes are the log's own
-writes and always commit.
+writes and always commit. Which commits are fsynced is the same split: `intent`, `commit` and every
+write the log makes itself are; `batch-start`, `result` and `batch-settled` are not
+(`AppendRequest.durable: false`).
 
 A parallel side effect can reach `result` while an earlier call still runs. Its events wait
 for that call in proposal order. When a `sessionReducer` runs, the answer record includes the
@@ -112,8 +114,9 @@ ranking:
 | | `sqliteStore`, `step` | a remote `RecordStore`, `turn` |
 |---|---|---|
 | **recovery granularity** | the last settled action | the last intent or checkpoint; unsafe calls settled since are reported unknown, idempotent ones re-run if a commit carried their decision, model calls since repeated |
-| **failure domain** | a process crash loses nothing committed; node or disk loss loses everything since the last slot image | node or disk loss loses at most the turn in flight |
-| cost of a commit | a local transaction | a network round trip |
+| **failure domain** | a process crash loses nothing committed; power loss as the row below; node or disk loss loses everything since the last slot image | node or disk loss loses at most the turn in flight |
+| **power loss** | loses at most the `batch-start`, `result` and `batch-settled` commits after the last fsynced one; they fold as a crash before them. On macOS `fsync` does not flush the drive's cache, so there this covers an OS crash only | the store's own guarantee |
+| cost of a commit | a local transaction, fsynced unless it is a recovery point | a network round trip |
 | appends, a turn of 2 rounds of 1 unsafe call, after admission | 5 | 3 |
 | appends, the same turn with every executable idempotent, after admission | 5 | 1 |
 | exactly-once settlement of admitted requests | yes | yes |
@@ -143,7 +146,7 @@ recovery point and saves well under a millisecond a turn, with the same failure 
 
 | deployment | store | policy | a 2-round turn costs, after admission | measured, a 1-round turn |
 |---|---|---|---|---|
-| stateful workers, local disk (the default) | `sqliteStore` | `step` | one claim statement and 5 local transactions | through the host, admission included: 5 store calls, none over a network; p50 1.1 ms, p99 20 to 25 ms |
+| stateful workers, local disk (the default) | `sqliteStore` | `step` | one claim statement and 5 local transactions | through the host, admission included: 5 store calls, none over a network; p50 1.1 ms, p99 20 to 25 ms (measured before safety commits were fsynced; three of this turn's commits now are, about 0.14 ms each on the measuring machine) |
 | a store over a network, executables mostly unsafe | your `RecordStore` | `turn` | 4 round trips: the claim and 3 appends | the claim and 2 appends, plus `release` and a cold `meta` and `read`: 6 store calls, 15 Postgres round trips through a node-postgres pool (an append is a 5-statement transaction); p50 19 ms, p99 45 to 47 ms, a queue receive and ack included |
 | a store over a network, executables idempotent | your `RecordStore` | `turn` | 2 round trips: the claim and 1 append | not measured |
 | a store over a network, long multi-round turns | your `RecordStore` | `turn`, `checkpointEveryRounds` | 4 round trips plus one per checkpoint | not measured |
@@ -336,8 +339,12 @@ real store (a `Proxy`), so a store must work through such a view. What the kerne
   already holds open with `SESSION_BUSY`, before it claims. A write that claims during a turn (a
   halt, an admission) shares the turn's cursor, and the later claim's epoch is the one both commit
   under.
-- **`append(sessionId, { epoch, expectedHead, rows, floor?, pending })`** commits every row or
+- **`append(sessionId, { epoch, expectedHead, rows, floor?, pending, durable? })`** commits every row or
   none, checks the epoch first (`SESSION_FENCED`) and the head second (`SESSION_WRITE_CONFLICT`).
+  Once it resolves, the rows and every earlier append to the session survive power loss, unless the
+  request says `durable: false`: then the store may make them durable later, and losing them with
+  every append after them folds as a crash before them. A store whose every commit is durable
+  ignores the field.
   The log attempts each append once and retries no refusal; a store that retries does so inside
   `append`, which is what idempotent puts are for. It resolves `committed`, `{ slot, position,
   lineage }`, whose position is greater than the session's previous commit's in the same lineage.

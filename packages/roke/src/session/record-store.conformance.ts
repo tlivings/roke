@@ -387,6 +387,21 @@ export function recordStoreConformance(runner: ConformanceRunner, name: string, 
         assert.deepStrictEqual(seqsOf(await store.read(p('s1'))), [1, 2, 3]);
       });
 
+      // Losing power is not something the suite can ask of a store; accepting the field is.
+      it('an append marked `durable: false` commits and reads back as any other, and a later one extends it', async () => {
+        const store = await open();
+        const p = (label: string): string => placed(store, label);
+        await created(store, p('s1'));
+        const { epoch } = await claimed(store, p('s1'));
+        await store.append(p('s1'), { epoch, expectedHead: 0, rows: rows(1, 2), pending: 0, at: 1_000, durable: false });
+
+        assert.deepStrictEqual(seqsOf(await store.read(p('s1'))), [1, 2]);
+
+        await store.append(p('s1'), { epoch, expectedHead: 2, rows: rows(3, 3), pending: 0, at: 2_000 });
+
+        assert.deepStrictEqual(seqsOf(await store.read(p('s1'))), [1, 2, 3]);
+      });
+
       it('a stale expectedHead is refused with SESSION_WRITE_CONFLICT and writes nothing', async () => {
         const store = await open();
         const p = (label: string): string => placed(store, label);

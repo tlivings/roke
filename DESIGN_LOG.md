@@ -1199,6 +1199,27 @@ models, a parent's and its delegates'. Re-indexing on a fold: the index is the s
 with the record, and a rule a model changes without changing its identity applies to later entries
 only. A chat role on indexed text: the entry's kind is the kernel's label.
 
+### An acknowledged commit is fsynced; the log names the ones that are not
+
+**Decision.** `AppendRequest.durable` defaults to true, and the log passes `false` only for a flush
+the `turn` policy would stage ("Records land at named flush points"): `batch-start`, `result` and
+`batch-settled`. The SQLite store rests at `synchronous=FULL` and relaxes one transaction to `NORMAL`
+when every append in it is marked, and for a lone claim or create. Durability is a prefix: a durable
+append makes every earlier append to the session durable.
+
+**Why.** A power cut dropped admissions the caller had been told were in, and intents whose bodies
+had run. The store interprets no fact, so only the log can say which commit somebody was told about.
+Under `step` a power loss now leaves at least what `turn` would have committed, so one rule states
+both.
+
+**Rejected.** `FULL` on every commit: seven fsyncs on a one-round turn where three carry a promise. A
+`durable: true` opt-in: a store that ignores the field would be unsafe, where ignoring `false` never
+is. A durable session claim in the SQLite store: the file is local, so a claim lost with the power
+has no surviving holder and no surviving record. `fullfsync`: three times the cost of `FULL` on
+every durable commit for a development platform, so the limit is documented. A store option for the
+sync mode: no consumer needs another value. A conformance case that cuts power: not expressible; the
+suite asks only that the field is accepted.
+
 ### Ownership is an epoch: a claim at open, a fence on every append, and no lease in the kernel
 
 **Decision.** A writer claims a session under a strictly increasing epoch, every append carries it,

@@ -19,6 +19,8 @@ export class CountingStore implements RecordStore {
   readonly slots = 1;
   /** What returned, in order: the method's name, a claim as `claim <epoch>`, an append as `append <kinds of its rows>`, and whatever a test notes. */
   readonly trace: string[] = [];
+  /** Every append that returned, in commit order. */
+  readonly requests: AppendRequest[] = [];
   private readonly inner: MemoryStore = memoryStore();
   readonly release?: (sessionId: string, epoch: number) => Promise<void>;
   private readonly latencyMs: number;
@@ -75,7 +77,10 @@ export class CountingStore implements RecordStore {
   }
 
   async append(sessionId: string, request: AppendRequest): Promise<Appended> {
-    return this.call(`append ${request.rows.map((row) => row.kind).join(',')}`, () => this.inner.append(sessionId, request));
+    const appended = await this.call(`append ${request.rows.map((row) => row.kind).join(',')}`, () => this.inner.append(sessionId, request));
+    this.requests.push(request);
+
+    return appended;
   }
 
   async fork(sessionId: string, throughSeq: number, newId: string): Promise<SessionMeta> {

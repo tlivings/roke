@@ -1454,7 +1454,11 @@ export class SessionLog<S extends RecordStore = RecordStore> {
       turn.settled += 1;
     }
 
-    return this.commits(reason, turn.settled) ? this.flush(cursor) : NOT_COMMITTED;
+    if (!this.commits(reason, turn.settled)) {
+      return NOT_COMMITTED;
+    }
+
+    return this.flush(cursor, reason === 'intent' || reason === 'commit');
   }
 
   private commits(reason: FlushReason, settled: number): boolean {
@@ -1815,15 +1819,16 @@ export class SessionLog<S extends RecordStore = RecordStore> {
     return row;
   }
 
-  private async flush(cursor: Cursor): Promise<AppendedRecords | undefined> {
-    return (await this.flushWithTime(cursor))?.appended;
+  /** `durable` is false only for a flush the `turn` policy would stage: nobody was told of it, so power loss may drop it. */
+  private async flush(cursor: Cursor, durable = true): Promise<AppendedRecords | undefined> {
+    return (await this.flushWithTime(cursor, durable))?.appended;
   }
 
   /**
    * A failed flush drops the cursor, whose head is past the store's, and the refusal stays on it, so
    * the open that holds it never writes again: a fenced turn does not claim back what fenced it.
    */
-  private async flushWithTime(cursor: Cursor): Promise<{ readonly appended: AppendedRecords; readonly at: number } | undefined> {
+  private async flushWithTime(cursor: Cursor, durable = true): Promise<{ readonly appended: AppendedRecords; readonly at: number } | undefined> {
     if (cursor.pending.length === 0) {
       return undefined;
     }
@@ -1859,7 +1864,7 @@ export class SessionLog<S extends RecordStore = RecordStore> {
       }
 
       const epoch = cursor.epoch;
-      const request: AppendRequest = { epoch, expectedHead, rows: rows.map((row) => stagedAsStored(row, epoch)), floor, pending, at };
+      const request: AppendRequest = { epoch, expectedHead, rows: rows.map((row) => stagedAsStored(row, epoch)), floor, pending, at, ...(durable ? {} : { durable: false }) };
 
       try {
         const appended = await this.store.append(cursor.sessionId, request);

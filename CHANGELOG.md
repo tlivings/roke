@@ -15,6 +15,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sample sessions written by 0.1.0, 0.1.1 and 0.1.2 are checked in, and a test reads, folds and
   continues each. `docs/storage.md`, "Compatibility across releases", says when
   `SESSION_RECORD_VERSION` and `SLOT_SCHEMA_VERSION` rise: an added optional key raises neither.
+- `AppendRequest.durable` (default `true`). The log passes `false` for a recovery-point commit; a
+  `RecordStore` whose every commit is durable ignores it.
 
 ### Changed
 
@@ -41,6 +43,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A resume retried after a crash on a session that is not paused fails `SESSION_NOT_PAUSED`, as its
   first attempt would have. It called the model as if it had claimed the pause.
 - A nonpositive search limit returns no hits in both built-in stores.
+- A commit the kernel acknowledges survives power loss over `sqliteStore`: admissions, action
+  intents, terminal commits with their settlements, halts, attempts and resume claims are fsynced
+  before the call resolves. Slot files rest at `synchronous=FULL`; only the commits `turn` would
+  stage (`batch-start`, `result`, `batch-settled`), claims and creates skip the fsync, and losing one
+  folds as a crash before it. On macOS `fsync` does not flush the drive cache, so the guarantee
+  there covers an OS crash only.
 
 ### Performance
 

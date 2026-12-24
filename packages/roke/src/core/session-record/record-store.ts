@@ -81,6 +81,13 @@ export interface AppendRequest {
   /** The requests the session owes once these rows are in. */
   readonly pending: number;
   readonly at: number;
+  /**
+   * Default true: once `append` resolves, the rows survive power loss, and so does every earlier
+   * append to the session. `false`: a recovery-point commit the kernel has acknowledged to nobody; a
+   * store may make it durable later, and losing it with every append after it folds as a crash
+   * before it. A store whose every commit is durable ignores it.
+   */
+  readonly durable?: boolean;
 }
 
 export interface PrunedRecords {

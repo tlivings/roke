@@ -444,10 +444,16 @@ is part of the schema: a file at `SLOT_SCHEMA_VERSION` with any other page size 
 
 Roke's record log and SQLite's write-ahead log are two logs with two jobs: the record log holds the
 application's facts and reconstructs agent state; the WAL gives the file its transactions and
-local crash recovery. The file runs in WAL mode with `synchronous=NORMAL`, which survives a process
-crash but not necessarily a power or storage failure, so the WAL is not the node-loss layer. A
-process that dies loses an incomplete transaction and nothing committed; records still staged in
-memory were never durable. Orderly shutdown runs a truncating checkpoint, which moves committed
+local crash recovery. The file runs in WAL mode and rests at `synchronous=FULL`. A commit the kernel
+has acknowledged to a caller, or runs an unsafe body on, is fsynced before `append` resolves. A
+recovery-point commit (a flush `turn` would stage: `batch-start`, `result`, `batch-settled`), a
+session claim and a create commit without an fsync and become durable with the next fsynced commit,
+since the WAL is one file. A process crash loses an incomplete transaction and nothing committed;
+records still staged in memory were never durable. Power loss loses at most the recovery-point
+commits after the last fsynced one, which fold as a crash before them. The `fsync` is the
+platform's: on macOS it does not flush the drive's cache (`F_FULLFSYNC` does, and is not set), so
+there the guarantee covers an OS crash, not a power cut. Losing the disk or the node loses the WAL
+with it: slot images are the layer for that. Orderly shutdown runs a truncating checkpoint, which moves committed
 WAL pages into the main file and changes where pages live, not what the facts are. SQLite permits
 one writer per file, which holds up because model calls and actions happen outside transactions and
 the transactions are brief.

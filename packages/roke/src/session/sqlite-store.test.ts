@@ -1,14 +1,15 @@
-import { afterAll, describe, expect, it, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { StoredRow } from '../core/index.js';
+import type { AppendRequest, StoredRow } from '../core/index.js';
 import { SessionErrors } from './errors.js';
 import { newSessionId } from './ids.js';
 import { recordStoreConformance } from './record-store.conformance.js';
 import { Database as SlotDatabase } from './sqlite.js';
 import { sqliteStore } from './sqlite-store.js';
+import type { SqliteStore } from './sqlite-store.js';
 
 const root = mkdtempSync(join(tmpdir(), 'sqlite-store-'));
 
@@ -494,5 +495,126 @@ describe('slot transactions and handle cleanup', () => {
     finally {
       db.close();
     }
+  });
+});
+
+describe('the sync level of each commit', () => {
+  const NORMAL = 1;
+  const FULL = 2;
+  const inTransaction = SlotDatabase.prototype.inTransaction;
+  const levels: number[] = [];
+  let store: SqliteStore;
+  let sessionId: string;
+  let epoch: number;
+
+  function level(db: SlotDatabase): number {
+    return db.getOnce<{ synchronous: number }>('PRAGMA synchronous')!.synchronous;
+  }
+
+  function slotDatabase(of: SqliteStore): SlotDatabase {
+    return (of as unknown as { files: { db: SlotDatabase }[] }).files[0]!.db;
+  }
+
+  function rowAt(seq: number, durable?: boolean): AppendRequest {
+    return { epoch, expectedHead: seq - 1, rows: [{ seq, kind: 'entry', stored: JSON.stringify({ seq }) }], pending: 0, at: seq, ...(durable === undefined ? {} : { durable }) };
+  }
+
+  async function newSession(): Promise<string> {
+    const id = newSessionId('u1', 1);
+    await store.create({ sessionId: id, ownerId: 'u1', harnessId: 'agent', createdAt: 1 });
+
+    return id;
+  }
+
+  beforeEach(async () => {
+    store = sqliteStore({ dir: mkdtempSync(join(root, 'sync-')), slots: 1 });
+    sessionId = await newSession();
+    ({ epoch } = await store.claim(sessionId));
+    levels.length = 0;
+    let depth = 0;
+
+    // Records the level each top-level write transaction runs at, read where the commit will use it.
+    SlotDatabase.prototype.inTransaction = function <T>(this: SlotDatabase, work: () => T, options?: { deferred?: boolean; relaxed?: boolean }): T {
+      return inTransaction.call(this, () => {
+        if (depth === 0 && !options?.deferred) {
+          levels.push(level(this));
+        }
+
+        depth += 1;
+
+        try {
+          return work();
+        }
+        finally {
+          depth -= 1;
+        }
+      }, options) as T;
+    };
+  });
+
+  afterEach(() => {
+    SlotDatabase.prototype.inTransaction = inTransaction;
+    store.closeHandles();
+  });
+
+  test('a slot file opens at FULL, before anything has set it', async () => {
+    const opened = sqliteStore({ dir: mkdtempSync(join(root, 'sync-')), slots: 1 });
+    await opened.changes(0, { after: 0 });
+
+    expect(level(slotDatabase(opened))).toBe(FULL);
+    opened.closeHandles();
+  });
+
+  test('an append is fsynced unless it says it may be lost', async () => {
+    await store.append(sessionId, rowAt(1));
+    await store.append(sessionId, rowAt(2, true));
+    await store.append(sessionId, rowAt(3, false));
+
+    expect(levels).toEqual([FULL, FULL, NORMAL]);
+  });
+
+  test('one durable append makes the whole batch durable', async () => {
+    const other = await newSession();
+    const claimed = await store.claim(other);
+    levels.length = 0;
+
+    await Promise.all([store.append(sessionId, rowAt(1, false)), store.append(other, { ...rowAt(1), epoch: claimed.epoch })]);
+
+    expect(levels).toEqual([FULL]);
+  });
+
+  test('a batch of claims and appends that may be lost is not fsynced', async () => {
+    const other = await newSession();
+    levels.length = 0;
+
+    await Promise.all([store.append(sessionId, rowAt(1, false)), store.claim(other)]);
+
+    expect(levels).toEqual([NORMAL]);
+  });
+
+  test('a fork, a title, a delete and an erase are fsynced', async () => {
+    await store.append(sessionId, rowAt(1));
+    levels.length = 0;
+
+    await store.fork(sessionId, 1, newSessionId('u1', 1));
+    await store.title(sessionId, 'named');
+    await store.delete(sessionId);
+    await store.erase('u1');
+
+    expect(levels).toEqual([FULL, FULL, FULL, FULL]);
+  });
+
+  test('a lone claim is not fsynced, and leaves the file at FULL', async () => {
+    const relaxed = spyOn(SlotDatabase.prototype, 'relaxed');
+
+    try {
+      await store.claim(sessionId);
+      expect(relaxed).toHaveBeenCalledTimes(1);
+    }
+    finally {
+      relaxed.mockRestore();
+    }
+
+    expect(level(slotDatabase(store))).toBe(FULL);
   });
 });

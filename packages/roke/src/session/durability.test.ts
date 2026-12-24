@@ -121,6 +121,65 @@ describe('the commit policy under turn', () => {
   });
 });
 
+describe('which commits must survive power loss', () => {
+  /** Each append as its last row's kind, marked where the log says it may be lost. */
+  function marks(store: CountingStore): string[] {
+    return store.requests.map((request) => `${request.rows.at(-1)!.kind}${request.durable === false ? ' (may be lost)' : ''}`);
+  }
+
+  test('under step, an intent and the turn\'s commit are durable, and a batch\'s start and results may be lost', async () => {
+    const store = countingStore();
+    const sessionId = await sessionIn(store);
+    const lookup = createExecutable({ name: 'lookup', kind: 'action', description: 'Reads.', schema: z.object({}), idempotent: true, execute: async () => 'found' });
+    const rounds: ToolCall[][] = [[{ name: 'probe', toolUseId: 'tu-1', input: {} }], [{ name: 'lookup', toolUseId: 'tu-2', input: {} }]];
+    const harness = await openHarness({ store, model: scriptedModel([...rounds, 'done'], []), executables: [probe(false), lookup] });
+
+    await drain(harness.turn({ input: 'go', sessionId, ownerId: 'u1' }));
+
+    // The intent, its batch settled, the idempotent batch's start, that batch settled, the commit.
+    expect(marks(store)).toEqual(['action-intent', 'entry (may be lost)', 'entry (may be lost)', 'entry (may be lost)', 'state']);
+  });
+
+  test('a result that settles on its own may be lost', async () => {
+    const store = countingStore();
+    const sessionId = await sessionIn(store);
+    const open = (await new SessionLog(store).open(sessionId))!;
+    const writer = open.writer();
+    writer.append({ kind: 'entry', entry: 'opening', input: 'go' });
+
+    await writer.flush('result');
+    await open.release();
+
+    expect(marks(store)).toEqual(['entry (may be lost)']);
+  });
+
+  test('a checkpoint under turn may be lost', async () => {
+    const store = countingStore();
+    const sessionId = await sessionIn(store);
+    const harness = await openHarness({ store, commit: { at: 'turn', checkpointEveryRounds: 1 }, model: scriptedModel([TWO_ROUNDS[0]!, 'done'], []), executables: [probe(false)] });
+
+    await drain(harness.turn({ input: 'go', sessionId, ownerId: 'u1' }));
+
+    expect(marks(store)).toEqual(['action-intent', 'entry (may be lost)', 'state']);
+  });
+
+  test('every write the log makes outside a turn is durable', async () => {
+    const store = countingStore();
+    const log = new SessionLog(store);
+    const { session } = await log.create('agent', 'u1');
+    const { sessionId } = session;
+    session.pauseMetadata = { reason: 'immediate', timestamp: 1, calls: [{ actionId: 't1', actionName: 'probe', actionInput: {} }], terminationMessage: 'approve?' };
+    await saveWith(log, session, [userMessage('look it up'), { role: 'assistant', content: [{ type: 'tool_use', name: 'probe', toolUseId: 't1', input: {} }] }]);
+    await log.admit(sessionId, { requestId: 'req-1', input: { kind: 'input', input: 'hi' } });
+    await log.attempt(sessionId, 'req-1');
+    await log.halt(sessionId, { action: 'cancel' });
+    await log.settle(sessionId, { requestId: 'req-1', attempt: 2, result: refusedResult(sessionId, toRuntimeError(CoreErrors.CANCELLED.create('stopped'))) });
+    await log.claimResume(sessionId);
+
+    expect(marks(store)).toEqual(['state', 'request', 'request', 'request', 'request', 'state']);
+  });
+});
+
 describe('the commit policy at construction', () => {
   test('an at outside step and turn is refused', () => {
     expect(() => new SessionLog(memoryStore(), { commit: { at: 'never' } as unknown as CommitPolicy })).toThrow(RangeError);

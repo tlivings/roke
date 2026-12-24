@@ -173,40 +173,66 @@ export class Database {
     }
   }
 
+  /**
+   * Runs `work` with commits that skip the fsync: power loss may drop them, a process crash does not.
+   * SQLite applies `synchronous` when the pragma is compiled and refuses it inside a transaction, so
+   * it is executed each time, never prepared once, and always outside one.
+   */
+  relaxed<T>(work: () => T): T {
+    this.db.exec('PRAGMA synchronous = NORMAL');
+
+    try {
+      return work();
+    }
+    finally {
+      this.db.exec('PRAGMA synchronous = FULL');
+    }
+  }
+
   // Top-level transactions default to BEGIN IMMEDIATE so writes take the WAL lock before pinning a
-  // snapshot; pass `{ deferred: true }` for a read-only snapshot. Nested ones use a savepoint.
-  inTransaction<T>(work: () => T, options?: { deferred?: boolean }): T {
-    if (this.depth === 0) {
-      if (options?.deferred) {
-        this.beginDeferredStmt ??= this.db.prepare('BEGIN');
-        this.beginDeferredStmt.run();
-      }
-      else {
-        this.beginImmediateStmt.run();
-      }
-
-      this.depth = 1;
-
-      try {
-        const result = work();
-        this.commitStmt.run();
-
-        return result;
-      }
-      catch (error) {
-        try {
-          this.rollbackStmt.run();
-        }
-        catch {
-          // SQLite may already have rolled back on a severe error (e.g. I/O or constraint with ON CONFLICT ROLLBACK).
-        }
-        throw error;
-      }
-      finally {
-        this.depth = 0;
-      }
+  // snapshot; pass `{ deferred: true }` for a read-only snapshot, and `{ relaxed: true }` for a
+  // commit power loss may drop. Nested ones use a savepoint and commit as the outer one does.
+  inTransaction<T>(work: () => T, options?: { deferred?: boolean; relaxed?: boolean }): T {
+    if (this.depth > 0) {
+      return this.inSavepoint(work);
     }
 
+    if (options?.deferred) {
+      this.beginDeferredStmt ??= this.db.prepare('BEGIN');
+
+      return this.between(this.beginDeferredStmt, work);
+    }
+
+    return options?.relaxed ?
+      this.relaxed(() => this.between(this.beginImmediateStmt, work)) :
+      this.between(this.beginImmediateStmt, work);
+  }
+
+  private between<T>(begin: Prepared, work: () => T): T {
+    begin.run();
+    this.depth = 1;
+
+    try {
+      const result = work();
+      this.commitStmt.run();
+
+      return result;
+    }
+    catch (error) {
+      try {
+        this.rollbackStmt.run();
+      }
+      catch {
+        // SQLite may already have rolled back on a severe error (e.g. I/O or constraint with ON CONFLICT ROLLBACK).
+      }
+      throw error;
+    }
+    finally {
+      this.depth = 0;
+    }
+  }
+
+  private inSavepoint<T>(work: () => T): T {
     const name = `roke_${this.depth}`;
     this.db.exec(`SAVEPOINT ${name}`);
     this.depth += 1;

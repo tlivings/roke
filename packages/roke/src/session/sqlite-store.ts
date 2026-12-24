@@ -100,11 +100,12 @@ export const SLOT_SCHEMA_VERSION = 1;
 export const SLOT_PAGE_SIZE = 16_384;
 
 // page_size applies only before the first table and before WAL. 1 MB cache (64 × 16 KB pages)
-// keeps per-slot memory bounded when many slots are open.
+// keeps per-slot memory bounded when many slots are open. FULL at rest, so a write nobody marked as
+// one power loss may drop is fsynced before it is acknowledged.
 const PRAGMAS = `
   PRAGMA page_size = ${SLOT_PAGE_SIZE};
   PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = NORMAL;
+  PRAGMA synchronous = FULL;
   PRAGMA cache_size = -1024;
 `;
 
@@ -525,6 +526,8 @@ class Slot {
     }
 
     const outcomes: OpOutcome[] = new Array<OpOutcome>(ops.length);
+    // One durable commit fsyncs the batch, its claims and creates with it.
+    const relaxed = ops.every((op) => op.kind !== 'commit' || op.request.durable === false);
 
     try {
       this.db.inTransaction(() => {
@@ -544,7 +547,7 @@ class Slot {
             outcomes[i] = this.execCommit(op.sessionId, op.request);
           }
         }
-      });
+      }, { relaxed });
     }
     catch {
       // An unexpected write-phase failure rolled back the batch; mark tombstone cache stale in case
@@ -617,14 +620,15 @@ class Slot {
   private runSingleOp(op: BatchedOp): void {
     try {
       if (op.kind === 'claim') {
-        // One statement on the turn path: no explicit transaction wrapper for a lone claim.
-        this.settleOp(op, this.execClaim(op.sessionId));
+        // One statement on the turn path: no explicit transaction wrapper for a lone claim. Relaxed: the
+        // next durable append fsyncs it too, and a claim lost with the power had only this node to hold it.
+        this.settleOp(op, this.db.relaxed(() => this.execClaim(op.sessionId)));
       }
       else if (op.kind === 'create') {
-        this.settleOp(op, this.db.inTransaction(() => this.execCreate(op.session)));
+        this.settleOp(op, this.db.inTransaction(() => this.execCreate(op.session), { relaxed: true }));
       }
       else {
-        this.settleOp(op, this.db.inTransaction(() => this.execCommit(op.sessionId, op.request)));
+        this.settleOp(op, this.db.inTransaction(() => this.execCommit(op.sessionId, op.request), { relaxed: op.request.durable === false }));
       }
     }
     catch (error) {
@@ -953,7 +957,7 @@ class Slot {
       }
 
       this.advanceHead();
-    });
+    }, { relaxed: true });
   }
 
   private requireSlotCount(slots: number): void {
