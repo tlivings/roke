@@ -1459,7 +1459,8 @@ local delete.
 ### Reconciling external actions
 
 If Roke saved intent for a non-idempotent action but lost the result, recovery reports
-`ACTION_OUTCOME_UNKNOWN` without retrying that call. Roke can't guarantee exactly-once effects in
+`ACTION_OUTCOME_UNKNOWN` without retrying that call. A cancel, a timeout, the turn's deadline or a
+closing harness that cuts the action off is answered the same way. Roke can't guarantee exactly-once effects in
 an external service.
 
 For a safe retry, an executable can look up the effect by `(ctx.sessionId, ctx.actionId)` before

@@ -35,6 +35,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - If a reducer returns state that cannot be recorded, the turn fails with the known action
   result and the last valid state. This also preserves the original error of a failed handoff.
+- A non-idempotent action cut off by a closing harness or the turn's deadline is answered
+  `ACTION_OUTCOME_UNKNOWN`, as one cut off by a cancel or its own timeout is. It was answered
+  `HARNESS_CLOSED` or `DEADLINE_EXCEEDED`, which reads as safe to call again.
+- A resume retried after a crash on a session that is not paused fails `SESSION_NOT_PAUSED`, as its
+  first attempt would have. It called the model as if it had claimed the pause.
 - A nonpositive search limit returns no hits in both built-in stores.
 
 ### Performance

@@ -59,8 +59,19 @@ import { executedAction } from './executed-action.js';
 import { bounded, errorAnswer, errorText, normalize, outcomeUnknown, outputBytes } from './answer.js';
 import type { ExecutedAction } from './executed-action.js';
 
-function isCutOff(error: RuntimeError): boolean {
-  return error.kind === 'interrupted' && (error.code === CoreErrors.CANCELLED.code || error.code === CoreErrors.ACTION_TIMEOUT.code);
+/** What stops a body from outside it, each with how the answer words it. */
+const CUT_OFF_CAUSES: ReadonlyMap<string, string> = new Map([
+  [CoreErrors.CANCELLED.code, 'the call was cancelled'],
+  [CoreErrors.HARNESS_CLOSED.code, 'the harness closed'],
+  [CoreErrors.DEADLINE_EXCEEDED.code, 'the run exceeded its deadline'],
+]);
+
+function cutOffCause(error: RuntimeError, timeoutMs: number | undefined): string | undefined {
+  if (error.kind !== 'interrupted') {
+    return undefined;
+  }
+
+  return error.code === CoreErrors.ACTION_TIMEOUT.code ? `the call timed out after ${timeoutMs}ms` : CUT_OFF_CAUSES.get(error.code);
 }
 
 type AnswerWriter = { answer(answer: Answer): void };
@@ -683,13 +694,11 @@ function settledAnswer(plan: ActionPlan, settled: ExecutionCompletedEvent | Exec
     return { answer, bytes: normalized.bytes };
   }
 
-  if (isCutOff(settled.error) && plan.executable.idempotent !== true) {
-    // The body may have run: a cancel or timeout on a side effect is an unknown outcome, as after a crash.
-    const cause = settled.error.code === CoreErrors.ACTION_TIMEOUT.code
-      ? `the call timed out after ${plan.executable.timeoutMs ?? config.actionTimeoutMs}ms before it returned a result`
-      : 'the call was cancelled before it returned a result';
+  const cause = cutOffCause(settled.error, plan.executable.timeoutMs ?? config.actionTimeoutMs);
 
-    return measuredError(outcomeUnknown(actionId, name, cause));
+  // The body may have run: a side effect cut off is an unknown outcome, as after a crash.
+  if (cause !== undefined && plan.executable.idempotent !== true) {
+    return measuredError(outcomeUnknown(actionId, name, `${cause} before it returned a result`));
   }
 
   // A thrown error's details are the executable's own object, not copied into the record.

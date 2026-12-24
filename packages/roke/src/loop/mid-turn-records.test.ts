@@ -325,7 +325,7 @@ describe('requests on the bare harness', () => {
     });
     await drainTurn(harness.turn({ input: 'go', sessionId, ownerId: 'u1' }));
     await harness.log.admit(sessionId, { requestId: 'req-r', input: { kind: 'resume', payload: 'approved' } });
-    expect(await harness.log.claimResume(sessionId)).toBe(true);
+    expect(await harness.log.claimResume(sessionId, { requestId: 'req-r' })).toBe(true);
     await harness.log.attempt(sessionId, 'req-r');
     harness.log.evict(sessionId);
 

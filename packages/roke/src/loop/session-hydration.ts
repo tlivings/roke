@@ -711,7 +711,8 @@ async function hydrateResume(config: PipelineConfig, entry: Extract<SessionEntry
     return { ...resumeContext(config, entry, { session, open, entries: session.spine, admission }), opening: 'resumed', events: [], halted: admitted.halt };
   }
 
-  if (admission && admission.attempt >= 2 && !session.pauseMetadata) {
+  // The claim, not the attempt count: a resume that died before claiming has no exchange to continue.
+  if (admission && !session.pauseMetadata && open.resumed()?.requestId === entry.requestId) {
     return continueResume(config, entry, open, admission);
   }
 

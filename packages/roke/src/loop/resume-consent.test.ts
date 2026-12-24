@@ -483,6 +483,29 @@ describe('a resume claims its pause after everything that can fail and before it
     expect(executed.value).toBe(true);
   });
 
+  test('a resume that never claimed is refused as not paused on every attempt, and calls no model', async () => {
+    const { tool, executed } = makeCloseAccountTool({
+      willSuspend: () => ({ mode: 'immediate' as const, value: 'Confirm?' }),
+      approved: () => true,
+    });
+    const { model, messagesAt } = createRecordingModel();
+    const config = makeConfig(model, new ExecutableRegistry([tool]));
+    const sessionId = await pause(config);
+    await resumeToResult(config, sessionId, 'approve');
+    const answered = messagesAt(1);
+    // Admitted after the pause was spent, and its first attempt died before it could be refused.
+    await config.sessionLog.admit(sessionId, { requestId: 'late', input: { kind: 'resume', payload: 'approve' } });
+    await config.sessionLog.attempt(sessionId, 'late');
+    config.sessionLog.evict(sessionId);
+
+    const result = await resumeToResult(config, sessionId, 'approve', { requestId: 'late' });
+
+    expect(result).toMatchObject({ outcome: 'failure', error: { code: 'SESSION_NOT_PAUSED' } });
+    expect(answered).toBeDefined();
+    expect(messagesAt(2)).toBeUndefined();
+    expect(executed.count).toBe(1);
+  });
+
   test('a resume retried after its claim committed and its attempt died continues and runs the approved call once', async () => {
     const { tool, executed } = makeCloseAccountTool({
       willSuspend: () => ({ mode: 'immediate' as const, value: 'Confirm?' }),

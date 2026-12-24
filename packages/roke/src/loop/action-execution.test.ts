@@ -1189,6 +1189,46 @@ describe('parent cancellation propagation', () => {
     expect(result).toEqual({ actionId: 'tu-1', status: 'error', output: { code: CoreErrors.ACTION_OUTCOME_UNKNOWN.code, message: 'Action "myTool" was interrupted: the call was cancelled before it returned a result. Its outcome is unknown, and it was not run again.' } });
   }, 2_000);
 
+  test.each([
+    [CoreErrors.HARNESS_CLOSED.code, 'the harness closed'],
+    [CoreErrors.DEADLINE_EXCEEDED.code, 'the run exceeded its deadline'],
+  ])('a tool that is not idempotent and is cut off by %s has an unknown outcome; an idempotent one keeps the reason', async (reason, cause) => {
+    async function cutOff(idempotent: boolean): Promise<Answer> {
+      const controller = new AbortController();
+      const executable = createExecutable({
+        name: 'myTool',
+        kind: 'action',
+        description: 'Ends when its signal does.',
+        schema: z.object({}),
+        idempotent,
+        execute: (_input, ctx) => new Promise<never>((_resolve, reject) => {
+          ctx.signal!.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+        }),
+      });
+      const results: Answer[] = [];
+      const gen = executeActionPlans({
+        plans: [{ action: { name: 'myTool', id: 'tu-1', input: {} }, executable }],
+        config: { budget: { maxIterations: 10, maxDurationMs: 60_000 }, stuckDetection: { repeatThreshold: 5, errorThreshold: 3 } },
+        state: new LoopState({}),
+        hooks: undefined,
+        hookCtx: TEST_HOOK_CTX,
+        ctx: makeCtx({ signal: controller.signal }),
+        results,
+      });
+      setTimeout(() => controller.abort(reason), 20);
+      let next = await gen.next();
+
+      while (!next.done) {
+        next = await gen.next();
+      }
+
+      return results[0]!;
+    }
+
+    expect(await cutOff(false)).toMatchObject({ output: { code: 'ACTION_OUTCOME_UNKNOWN', message: `Action "myTool" was interrupted: ${cause} before it returned a result. Its outcome is unknown, and it was not run again.` } });
+    expect(codeOf(await cutOff(true))).toBe(reason);
+  }, 2_000);
+
   test('a timed-out tool that is not idempotent gets an interrupted result; an idempotent one keeps the plain timeout', async () => {
     async function timeOut(executable: ReturnType<typeof createExecutable>): Promise<string | undefined> {
       const results: Answer[] = [];
