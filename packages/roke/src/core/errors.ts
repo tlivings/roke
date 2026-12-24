@@ -109,6 +109,9 @@ const CORE_ERROR_SPECS = {
   DUPLICATE_REQUEST: 'This request already ran in the session',
   // Attempts reached the host's cap across process deaths; it never runs again.
   REQUEST_ABANDONED: 'The request was abandoned after repeated attempts',
+  // A request, or a turn's exchange, that was open in a copy of the session restored from an image
+  // older than its last write. Never run again under the same id: the caller checks its effects first.
+  REQUEST_OUTCOME_UNKNOWN: 'The request may already have run; its outcome is unknown',
   // Stands in on a retry's replay of a stored failure, with the stored outcome in `details.outcome`.
   REQUEST_SETTLED: 'This request already ran in the session and did not succeed',
   HOST_CLOSED: 'The host is closed',

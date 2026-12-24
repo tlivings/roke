@@ -17,12 +17,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SESSION_RECORD_VERSION` and `SLOT_SCHEMA_VERSION` rise: an added optional key raises neither.
 - `AppendRequest.durable` (default `true`). The log passes `false` for a recovery-point commit; a
   `RecordStore` whose every commit is durable ignores it.
+- The session record `{ kind: 'rewound' }`, `SessionRead.rewound`, `rewoundAt` on `FoldResult`,
+  `PendingRequest`, `OpenSession` and an outstanding `ActionExecutionState`,
+  `CoreErrors.REQUEST_OUTCOME_UNKNOWN`, the notice `request outcome unknown`, and `handoff` on
+  `SlotImagePointer`, on an `imaged` `SlotImageResult` and on the `imaged` and `restored` slot events.
+  Upgrade readers before writers: releases 0.1.0 to 0.1.2 refuse a session that holds the new record
+  with `VALIDATION_FAILED`.
 
 ### Changed
 
 - A stored record at the current record version that holds a key this release does not define
   is refused with `RECORD_VERSION_UNSUPPORTED` and `details.unknownKeys`, not `VALIDATION_FAILED`:
   a newer release wrote it. Releases 0.1.0 to 0.1.2 still report it as `VALIDATION_FAILED`.
+- The first touch of a slot this disk closed with `closeSlot` or `close` reads the image pointer and
+  writes it, so the blob sink must be reachable then. A store opened on such a file without `blobs`
+  refuses it and says what to do.
+- `SLOT_SCHEMA_MISMATCH` says to keep the slot file and open it with a release that reads it. It said
+  to delete the file, which discards the sessions in it.
 
 ### Changed
 
@@ -42,6 +53,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `HARNESS_CLOSED` or `DEADLINE_EXCEEDED`, which reads as safe to call again.
 - A resume retried after a crash on a session that is not paused fails `SESSION_NOT_PAUSED`, as its
   first attempt would have. It called the model as if it had claimed the pause.
+- A slot restored from an image no longer repeats side effects. `closeSlot`, `close` and
+  `host.release` publish the image as a handoff, which one restore may take and replay as a restart
+  on the same disk would. After any other restore each session records `rewound` at its first write:
+  a request that was pending settles `REQUEST_OUTCOME_UNKNOWN` without running, every call left open
+  is answered `ACTION_OUTCOME_UNKNOWN` (idempotent ones included), and a pause is void, so a resume
+  fails `SESSION_NOT_PAUSED` with `details.rewoundAt`. A request admitted after the restore runs
+  normally. A turn that settled entirely after the last image is not in it and cannot be reported.
+- A process restarted on a slot it closed cleanly is fenced as it opens the file, not at its next
+  image, when another copy took the slot first, and the error lists the files to delete.
+- A restore removes a write-ahead log left beside a deleted slot file; SQLite could replay it over
+  the restored image.
 - A nonpositive search limit returns no hits in both built-in stores.
 - A commit the kernel acknowledges survives power loss over `sqliteStore`: admissions, action
   intents, terminal commits with their settlements, halts, attempts and resume claims are fsynced

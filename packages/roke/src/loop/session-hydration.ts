@@ -36,9 +36,10 @@ import type {
   ApprovalDecision,
   RecordedAction,
   RecordedDecision,
+  RokeError,
   SuspendDirective,
 } from '../core/index.js';
-import { CoreErrors, eventsFor, recordedValue } from '../core/index.js';
+import { CoreErrors, creatingSeqOf, eventsFor, recordedValue } from '../core/index.js';
 import { z } from 'zod';
 import type { ZodType } from 'zod';
 import type { InboxSteering, KnownRequest, OpenOptions, OpenSession, RequestSettlement, SessionLog } from '../session/index.js';
@@ -267,6 +268,14 @@ interface Admitted {
   readonly halt: PendingHalt | undefined;
 }
 
+/** One message for every refusal of work a restored copy shows as open: the loop's and the host's settlement of it. */
+export function requestOutcomeUnknown(sessionId: string, requestId: string, rewoundAt: number): RokeError {
+  return CoreErrors.REQUEST_OUTCOME_UNKNOWN.create(
+    `Request ${requestId} was open in session ${sessionId} when the session was restored from a copy that may be older than its last write (rewound at seq ${rewoundAt}). It may have run in part or whole before the restore, so it was not run again. Check the effects of its actions, then send it again under a new requestId.`,
+    { requestId, sessionId, rewoundAt },
+  );
+}
+
 /**
  * An id the inbox does not know was never admitted (the bare harness); whether it is a first run
  * or a redelivery is for `continues` to say.
@@ -277,6 +286,10 @@ function admittedIn(known: KnownRequest | undefined, sessionId: string, requestI
   }
 
   const pending = known?.request;
+
+  if (pending?.rewoundAt !== undefined) {
+    throw requestOutcomeUnknown(sessionId, requestId, pending.rewoundAt);
+  }
 
   return { admission: { requestId, attempt: pending?.attempts ?? 1 }, halt: pending?.halt };
 }
@@ -362,6 +375,32 @@ function continues(admission: TurnAdmission | undefined, open: OpenSession): boo
   return admission !== undefined && open.writer().openings.has(admission.requestId);
 }
 
+/**
+ * The bare harness admits nothing, so a redelivery is known only by what its first run wrote at
+ * `seq`: its opening, or its claim of a pause. Below a `rewound` record that run may have gone on.
+ */
+function assertNotRewound(open: OpenSession, requestId: string, seq: number): void {
+  const rewoundAt = open.rewoundAt();
+
+  if (rewoundAt !== undefined && seq < rewoundAt) {
+    throw requestOutcomeUnknown(open.session.sessionId, requestId, rewoundAt);
+  }
+}
+
+function notPaused(open: OpenSession): RokeError {
+  const { sessionId } = open.session;
+  const rewoundAt = open.rewoundAt();
+
+  if (rewoundAt === undefined) {
+    return CoreErrors.SESSION_NOT_PAUSED.create(`Session ${sessionId} is not paused`, { sessionId });
+  }
+
+  return CoreErrors.SESSION_NOT_PAUSED.create(
+    `Session ${sessionId} is not paused. Any pause it held before seq ${rewoundAt} was voided: the session was restored from a copy that may be older than its last write, so that pause's resume may already have run. Send a new message; the model is shown the paused calls as outcome unknown.`,
+    { sessionId, rewoundAt },
+  );
+}
+
 /** Asking the model again after this would answer the request twice. */
 function finalReply(open: OpenSession): SpineEntry | undefined {
   const writer = open.writer();
@@ -406,6 +445,11 @@ async function hydrateNew(config: PipelineConfig, entry: Extract<SessionEntry, {
   const halted = admitted?.halt;
 
   const continued = continues(admission, open);
+
+  if (admission && continued) {
+    assertNotRewound(open, admission.requestId, creatingSeqOf(open.writer().openings.get(admission.requestId)!));
+  }
+
   // Accepted where the turn opened: the opening and the model's request hold this one value.
   const { input } = entry.request;
 
@@ -711,13 +755,17 @@ async function hydrateResume(config: PipelineConfig, entry: Extract<SessionEntry
     return { ...resumeContext(config, entry, { session, open, entries: session.spine, admission }), opening: 'resumed', events: [], halted: admitted.halt };
   }
 
+  const claim = open.resumed();
+
   // The claim, not the attempt count: a resume that died before claiming has no exchange to continue.
-  if (admission && !session.pauseMetadata && open.resumed()?.requestId === entry.requestId) {
+  if (admission && !session.pauseMetadata && claim?.requestId === entry.requestId) {
+    assertNotRewound(open, admission.requestId, claim!.seq);
+
     return continueResume(config, entry, open, admission);
   }
 
   if (!session.pauseMetadata) {
-    throw CoreErrors.SESSION_NOT_PAUSED.create(`Session ${entry.sessionId} is not paused`, { sessionId: entry.sessionId });
+    throw notPaused(open);
   }
 
   // Captured before claimResume, which clears `pauseMetadata` on the hydrated session.

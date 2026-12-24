@@ -926,3 +926,13 @@ describe('json validation copy-on-write and rejections', () => {
     expect(wrapped.safeParse({ data: { bad: Number.NaN } }).success).toBe(false);
   });
 });
+
+describe('the rewound record', () => {
+  test('is its kind and its envelope: it round-trips, and a field beside them is refused', () => {
+    const { serialized } = prepareRecord({ kind: 'rewound' });
+
+    expect(JSON.parse(serialized)).toEqual({ kind: 'rewound' });
+    expect(parseSessionRecord({ ...envelope, kind: 'rewound' })).toEqual({ ...envelope, kind: 'rewound' });
+    expect(accepts({ ...envelope, kind: 'rewound', from: 3 })).toBe(false);
+  });
+});

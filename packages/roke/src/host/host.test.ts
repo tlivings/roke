@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import type { TurnResult, Decision, ExecutionContext, JsonObject, JsonValue, OnConfig, RequestRecord, RuntimeEvent, SpineEntry, Model, TurnOpening } from '../core/index.js';
+import type { TurnResult, Decision, Executable, ExecutionContext, JsonObject, JsonValue, OnConfig, RequestRecord, RuntimeEvent, SpineEntry, Model, TurnOpening } from '../core/index.js';
 import type { Message, ModelStreamEvent, StreamResult } from '../chat/index.js';
 import { CoreErrors, isRequestNotice, isTerminalEvent } from '../core/index.js';
 import { asModel, createExecutable } from '../runtime/index.js';
@@ -1536,7 +1536,7 @@ describe('host slot release', () => {
     order.push('other slot');
     const report = await released;
 
-    expect(report).toEqual({ slot: 0, drained: true, image: { kind: 'imaged', slot: 0, key: expect.stringMatching(/^slots\/0\//) }, errors: [] });
+    expect(report).toEqual({ slot: 0, drained: true, image: { kind: 'imaged', slot: 0, key: expect.stringMatching(/^slots\/0\//), handoff: true }, errors: [] });
     expect(order).toEqual(['other slot', 'released']);
     expect(otherResult.outcome).toBe('success');
     expect((await running.result).outcome).toBe('success');
@@ -5352,5 +5352,213 @@ describe('host reliability and lifecycle guards', () => {
 
     await a.host.close();
     await b.host.close();
+  });
+});
+
+describe('a slot restored on a node that took no handoff', () => {
+  interface Node extends Served {
+    readonly dir: string;
+  }
+
+  /** Nodes that share one sink and one ledger of what their actions did; `hold` keeps a turn at its model call. */
+  function world() {
+    const charges: string[] = [];
+    const blobs = new MemoryBlobs();
+    const root = mkdtempSync(join(tmpdir(), 'host-restored-'));
+    const hold: { until: Promise<void> | undefined; reached: () => void } = { until: undefined, reached: () => { } };
+    const charge = createExecutable({ name: 'charge', kind: 'action', description: 'Charges a card.', schema: z.object({}), execute: function (_input, ctx) {
+      charges.push(ctx.actionId!);
+
+      return 'charged';
+    } });
+    const refund = createExecutable({
+      name: 'refund', kind: 'action', description: 'Refunds, once approved.', schema: z.object({}),
+      suspend: { willSuspend: () => ({ mode: 'immediate' as const, value: 'refund?' }), approved: () => true },
+      execute: function (_input, ctx) {
+        charges.push(ctx.actionId!);
+
+        return 'refunded';
+      },
+    });
+
+    /** One call per opening, named by its input, then a reply. */
+    const model = asModel<JsonObject, { readonly owed: string | undefined }>({
+      init: () => ({ owed: undefined }),
+      evolve: (state, entry) => (entry.kind === 'opening' ? { owed: String(entry.input) } : entry.kind === 'decision' ? { owed: undefined } : state),
+       
+      async* decide({ state }) {
+        hold.reached();
+        await hold.until;
+
+        return state.owed === undefined ? { kind: 'finish', text: 'done' } : { kind: 'act', actions: [{ name: state.owed, input: {} }] };
+      },
+    }, { id: 'rules:charge', name: 'charge' });
+
+    async function node(dir = mkdtempSync(join(root, 'node-')), executables: Executable[] = [charge, refund]): Promise<Node> {
+      const served = await serve(sqliteStore({ dir, slots: 1, blobs }), config(model, { executables }), { policy: { imageEveryMs: Infinity } });
+
+      return { ...served, dir };
+    }
+
+    return { charges, hold, node, charge, cleanUp: () => rmSync(root, { recursive: true, force: true }) };
+  }
+
+  /** Node A images while `req-1` waits on its first model call, then finishes it: the image is behind. */
+  async function imagedMidTurn(setting: ReturnType<typeof world>): Promise<{ a: Node; id: string }> {
+    const a = await setting.node();
+    const id = await a.host.create({ ownerId: 'u1' });
+    const held = gate();
+    const reached = gate();
+    setting.hold.until = held.opened;
+    setting.hold.reached = reached.open;
+    const turn = a.host.send(id, { input: 'charge', requestId: 'req-1' });
+    await reached.opened;
+    await a.log.store.imageAll();
+    held.open();
+
+    expect((await turn.result).outcome).toBe('success');
+    expect(setting.charges).toHaveLength(1);
+
+    return { a, id };
+  }
+
+  test('a request the image shows pending is settled as unknown by recover, a retry gets that answer, and a new request runs', async () => {
+    const setting = world();
+    const { id } = await imagedMidTurn(setting);
+    const b = await setting.node();
+    const seen = notices(b.host, id);
+    const unknown = notice(b.host, id, 'request outcome unknown');
+
+    expect(await b.host.recover()).toEqual({ sessions: 1, pending: 1, failed: [] });
+    await unknown;
+
+    const retried = await b.host.send(id, { input: 'charge', requestId: 'req-1' }).result;
+    const { rewoundAt } = noticed(seen, 'request outcome unknown')[0]!;
+
+    expect(retried).toMatchObject({ outcome: 'failure', error: { code: 'REQUEST_OUTCOME_UNKNOWN', details: { requestId: 'req-1', sessionId: id, rewoundAt } } });
+    expect(noticed(seen, 'request outcome unknown')).toEqual([{ requestId: 'req-1', rewoundAt }]);
+    expect(noticed(seen, 'request settled')).toHaveLength(1);
+    expect(setting.charges).toHaveLength(1);
+    expect((await b.host.send(id, { input: 'charge', requestId: 'req-2' }).result).outcome).toBe('success');
+    expect(setting.charges).toHaveLength(2);
+
+    await b.host.close();
+    setting.cleanUp();
+  });
+
+  test('a retry that arrives with no recover first gets the same answer', async () => {
+    const setting = world();
+    const { id } = await imagedMidTurn(setting);
+    const b = await setting.node();
+
+    expect((await b.host.send(id, { input: 'charge', requestId: 'req-1' }).result).error?.code).toBe('REQUEST_OUTCOME_UNKNOWN');
+    expect((await b.log.requests(id)).pending).toEqual([]);
+    expect(setting.charges).toHaveLength(1);
+
+    await b.host.close();
+    setting.cleanUp();
+  });
+
+  test('a stop does not answer it as cancelled, which would say it did not run', async () => {
+    const setting = world();
+    const { id } = await imagedMidTurn(setting);
+    const b = await setting.node();
+    await b.host.stop(id, { reason: 'operator' });
+
+    expect((await b.host.send(id, { input: 'charge', requestId: 'req-1' }).result).error?.code).toBe('REQUEST_OUTCOME_UNKNOWN');
+
+    await b.host.close();
+    setting.cleanUp();
+  });
+
+  test('the answer survives a restart of the new node and a further restore', async () => {
+    const setting = world();
+    const { id } = await imagedMidTurn(setting);
+    const b = await setting.node();
+    await b.host.send(id, { input: 'charge', requestId: 'req-1' }).result;
+    const folded = await b.log.inspect(id);
+    await b.log.store.imageAll();
+    b.log.store.closeHandles();
+    const restarted = await setting.node(b.dir);
+
+    expect(await restarted.log.inspect(id)).toEqual(folded!);
+
+    const c = await setting.node();
+
+    expect((await c.host.send(id, { input: 'charge', requestId: 'req-1' }).result).error?.code).toBe('REQUEST_OUTCOME_UNKNOWN');
+    expect(setting.charges).toHaveLength(1);
+
+    await c.host.close();
+    await restarted.host.close();
+    setting.cleanUp();
+  });
+
+  test('after a close, the next node replays the request the slot still owed, once', async () => {
+    const setting = world();
+    const a = await setting.node();
+    const id = await a.host.create({ ownerId: 'u1' });
+    await owe(a.log, id, 'req-1', 'charge');
+    await a.host.close();
+    const b = await setting.node();
+
+    expect((await b.host.recover()).pending).toBe(1);
+    expect((await b.host.send(id, { input: 'charge', requestId: 'req-1' }).result).outcome).toBe('success');
+    expect(setting.charges).toHaveLength(1);
+
+    await b.host.close();
+    setting.cleanUp();
+  });
+
+  test('a pause the image holds is void: its resume may have run on the lost node', async () => {
+    const setting = world();
+    const a = await setting.node();
+    const id = await a.host.create({ ownerId: 'u1' });
+    expect((await a.host.send(id, { input: 'refund', requestId: 'req-1' }).result).outcome).toBe('suspended');
+    await a.log.store.imageAll();
+    expect((await a.host.send(id, { resume: 'yes', requestId: 'req-r' }).result).outcome).toBe('success');
+    expect(setting.charges).toHaveLength(1);
+
+    const b = await setting.node();
+    const resumed = await b.host.send(id, { resume: 'yes', requestId: 'req-r' }).result;
+
+    expect(resumed.error).toMatchObject({ code: 'SESSION_NOT_PAUSED', details: { sessionId: id, rewoundAt: expect.any(Number) } });
+    expect(setting.charges).toHaveLength(1);
+
+    await b.host.close();
+    setting.cleanUp();
+  });
+
+  test('a delegate call open in the image is answered as unknown, and its branch\'s actions do not run again', async () => {
+    const setting = world();
+    let imageParent: (() => Promise<unknown>) | undefined;
+    const child = await openHarness({ store: memoryStore(), ...config(asModel<JsonObject, number>({
+      init: () => 0,
+      evolve: (count, entry) => (entry.kind === 'answer' ? count + 1 : count),
+       
+      async* decide({ state }) {
+        await imageParent?.();
+        imageParent = undefined;
+
+        return state > 0 ? { kind: 'finish', text: 'charged it' } : { kind: 'act', actions: [{ name: 'charge', input: {} }] };
+      },
+    }, { id: 'rules:child', name: 'child' }), { executables: [setting.charge] }) });
+    const delegate = child.asExecutable({ name: 'charge', description: 'Charges through a delegate.', schema: z.object({}) });
+    const a = await setting.node(undefined, [delegate]);
+    const id = await a.host.create({ ownerId: 'u1' });
+    imageParent = () => a.log.store.imageAll();
+    await a.host.send(id, { input: 'charge', requestId: 'req-1' }).result;
+    expect(setting.charges).toHaveLength(1);
+
+    const b = await setting.node(undefined, [delegate]);
+    await b.host.send(id, { input: 'charge', requestId: 'req-1' }).result;
+    const next = await b.host.send(id, { input: 'refund', requestId: 'req-2' }).result;
+    const [answer] = (await b.log.inspect(id))!.entries.filter(({ kind }) => kind === 'answer');
+
+    expect(next.outcome).toBe('success');
+    expect(answer).toMatchObject({ status: 'error', output: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+    expect(setting.charges).toHaveLength(1);
+
+    await b.host.close();
+    setting.cleanUp();
   });
 });

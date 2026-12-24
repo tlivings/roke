@@ -24,7 +24,7 @@ export const SessionErrors = {
     retryable: false,
     clientMessage: 'The session store was opened with a different slot count',
   }),
-  // The slot schema is never migrated: the operator deletes the file to have it rebuilt.
+  // The slot schema is never migrated: the operator opens the file with a release that reads it.
   SLOT_SCHEMA_MISMATCH: defineError('SLOT_SCHEMA_MISMATCH', {
     kind: 'defect',
     retryable: false,

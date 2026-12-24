@@ -693,6 +693,9 @@ const recordShapes = {
     anchor: entryIdSchema,
     actionIds: z.array(z.string().min(1)).min(1),
   },
+  // This copy of the session may be behind what an earlier owner committed. No fields: its own seq
+  // is the cut, and everything open below it may already have run.
+  rewound: { kind: z.literal('rewound') },
 };
 
 // A running turn takes a steer as an opening, so a log that steers a resume is refused on both paths.
@@ -721,6 +724,7 @@ export const sessionRecordBodySchema = z.discriminatedUnion('kind', [
   z.strictObject(recordShapes.compaction),
   z.strictObject(recordShapes.state),
   z.strictObject(recordShapes.actionIntent),
+  z.strictObject(recordShapes.rewound),
   z.discriminatedUnion('op', [
     steersAnInput(z.strictObject(admittedShape)),
     z.strictObject(attemptShape),
@@ -734,6 +738,7 @@ const sessionRecordSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...envelopeShape, ...recordShapes.compaction }),
   z.strictObject({ ...envelopeShape, ...recordShapes.state }),
   z.strictObject({ ...envelopeShape, ...recordShapes.actionIntent }),
+  z.strictObject({ ...envelopeShape, ...recordShapes.rewound }),
   z.discriminatedUnion('op', [
     steersAnInput(z.strictObject({ ...envelopeShape, ...admittedShape })),
     z.strictObject({ ...envelopeShape, ...attemptShape }),

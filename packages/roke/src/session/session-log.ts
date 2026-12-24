@@ -123,6 +123,11 @@ interface Cursor extends SessionFold {
   /** Halts staged: a flush that sees this change under it lost its steers to the halt. */
   halts: number;
   pending: StagedRow[];
+  /**
+   * The `rewound` record a marked read owes, folded already and written as the first row of the next
+   * append. Apart from `pending`, so a read alone writes nothing and leaves the cursor evictable.
+   */
+  owed: StagedRow | undefined;
   /** Number of flushes currently in flight for this cursor; eviction skips it while nonzero. */
   flushing: number;
   /** Monotonic recency counter updated on remember and touch so trim can evict an older released cursor first. */
@@ -150,6 +155,7 @@ function cursorOf(fold: SessionFold, meta: CursorMeta | undefined): Cursor {
     stagedSteers: 0,
     halts: 0,
     pending: [],
+    owed: undefined,
     flushing: 0,
     touched: 0,
     held: 0,
@@ -163,6 +169,19 @@ function cursorOf(fold: SessionFold, meta: CursorMeta | undefined): Cursor {
 /** The fold of a session no record has reached yet. */
 function freshCursor(sessionId: string): Cursor {
   return cursorOf(foldSession({ records: [], head: 0, retainedFromSeq: 1, sessionId }), undefined);
+}
+
+/** The cursor of a read. A marked one folded a record its store does not hold yet, so its head is one past the store's. */
+function cursorOfRead(sessionId: string, read: SessionRead, meta: CursorMeta, at: number): Cursor {
+  const cursor = cursorOf(foldSession(foldInput(sessionId, read)), meta);
+
+  if (!read.rewound) {
+    return cursor;
+  }
+
+  const { serialized } = prepareRecord({ kind: 'rewound' });
+
+  return { ...cursor, durable: read.head, owed: { seq: cursor.head, kind: 'rewound', serialized, at, searchable: [], unindex: undefined, floor: undefined } };
 }
 
 function cursorInbox(inbox: RequestInbox): RequestInbox {
@@ -397,6 +416,8 @@ export interface OpenSession {
   actionExecution(): ActionExecutionState;
   /** The latest resume claim the log holds: the request that continues the exchange the spine ends in, unless a newer opening outranks it. */
   resumed(): ResumeClaim | undefined;
+  /** The seq of the latest `rewound` record the log holds, staged or owed included: what is below it may already have run. */
+  rewoundAt(): number | undefined;
   /** The inbox's entry for the id, settled or pending, staged rows included, read off the held cursor. */
   request(requestId: string): KnownRequest | undefined;
   /**
@@ -809,7 +830,7 @@ const DEFAULT_MAX_RESIDENT_SESSIONS = 1024;
 function foldInput(sessionId: string, read: SessionRead): FoldInput {
   const records: SessionRecord[] = read.rows.map((row) => parseSessionRecord(JSON.parse(row.stored)));
 
-  return { records, head: read.head, retainedFromSeq: read.floor, sessionId };
+  return { records, head: read.head, retainedFromSeq: read.floor, sessionId, rewound: read.rewound === true };
 }
 
 function foldRead(sessionId: string, read: SessionRead): FoldResult {
@@ -1076,6 +1097,7 @@ export class SessionLog<S extends RecordStore = RecordStore> {
       save: (saved, options) => this.saveOn(cursor, saved, options, pin),
       actionExecution: () => executionOf(cursor),
       resumed: () => cursor.resumed,
+      rewoundAt: () => cursor.rewoundAt,
       request: (requestId) => knownRequest(cursor, requestId),
       steering: (own, tagged) => inboxSteering(cursor, own, tagged),
       release: () => {
@@ -1839,7 +1861,8 @@ export class SessionLog<S extends RecordStore = RecordStore> {
 
     cursor.flushing += 1;
     this.evictableCursors.delete(cursor);
-    const rows = cursor.pending;
+    const rows = cursor.owed ? [cursor.owed, ...cursor.pending] : cursor.pending;
+    cursor.owed = undefined;
     cursor.pending = [];
     const steers = cursor.stagedSteers;
     cursor.stagedSteers = 0;
@@ -2062,7 +2085,7 @@ export class SessionLog<S extends RecordStore = RecordStore> {
       return this.adopt(raced, meta, options);
     }
 
-    return { meta, cursor: this.remember(cursorOf(foldSession(foldInput(sessionId, read)), meta), options) };
+    return { meta, cursor: this.remember(cursorOfRead(sessionId, read, meta, this.now()), options) };
   }
 
   private adopt(resident: Cursor, meta: CursorMeta, options: { hold: boolean }): Loaded {

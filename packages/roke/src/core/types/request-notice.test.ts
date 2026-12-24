@@ -20,6 +20,7 @@ const published = [
   { ...host.progress('request settled'), message: 'request settled', details: { requestId: 'r', attempt: 1, outcome: 'failure', trimmed: ['structured'] } },
   { ...host.progress('request cancelled'), message: 'request cancelled', details: { requestId: 'r', reason: 'operator' } },
   { ...host.progress('request abandoned'), message: 'request abandoned', details: { requestId: 'r', attempts: 3 } },
+  { ...host.progress('request outcome unknown'), message: 'request outcome unknown', details: { requestId: 'r', rewoundAt: 4 } },
   { ...host.progress('request halted'), message: 'request halted', details: { action: 'cancel', seq: 6, reason: 'operator' } },
   { ...host.progress('request write failed'), message: 'request write failed', details: { op: 'halt', code: 'STORE_UNAVAILABLE', error: 'down' } },
   { ...turn.progress('steer taken'), message: 'steer taken', details: { requestId: 's' } },

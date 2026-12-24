@@ -40,8 +40,10 @@ export type ActionExecutionState =
     readonly kind: 'outstanding';
     /** No `action-intent` covers these: they never ran and are safe to run once. */
     readonly neverStarted: readonly string[];
-    /** A `action-intent` covers these: they may have run, so at-most-once applies. */
+    /** A `action-intent` covers these, or a `rewound` record follows their decision: they may have run, so at-most-once applies. */
     readonly outcomeUnknown: readonly string[];
+    /** The seq of the `rewound` record that follows the decision: every call is then in `outcomeUnknown`. */
+    readonly rewoundAt?: number;
   };
 
 /** The latest `halt` written after the request's admission: whoever holds the session's claim settles the request, never the fold. */
@@ -63,11 +65,13 @@ export interface PendingRequest {
   readonly halt?: PendingHalt;
   /** Absent for `queue`, as on the record. */
   readonly deliver?: Exclude<RequestDelivery, 'queue'>;
+  /** The seq of the latest `rewound` record after the admission: the request may already have run, so it is settled and never run. */
+  readonly rewoundAt?: number;
 }
 
 /** What a running turn may take, durability aside: shared so the writer's count and its offer cannot drift. */
 export function isSteerable(request: PendingRequest): boolean {
-  return request.deliver !== undefined && request.halt === undefined;
+  return request.deliver !== undefined && request.halt === undefined && request.rewoundAt === undefined;
 }
 
 /** `seq`, `attempt` and `result` are absent when only the ledger remembers it. */
@@ -96,6 +100,8 @@ export interface FoldInput {
   readonly retainedFromSeq: number;
   /** An `admitted` record addressed elsewhere (a fork's copy) is ignored; a settlement's result answers as this session's. */
   readonly sessionId: string;
+  /** The read's `SessionRead.rewound`, folded as the `rewound` record at `head + 1` that the session's next append writes. */
+  readonly rewound?: boolean;
 }
 
 /**
@@ -125,6 +131,8 @@ export interface FoldResult {
   /** The floor the next `state` record should carry. */
   readonly retainedFromSeq: number;
   readonly requests: RequestInbox;
+  /** The seq of the latest `rewound` record in range: this copy may be behind what was committed before it. */
+  readonly rewoundAt: number | undefined;
   /** The model the latest `state` record was written under; `undefined` with no `state` record. */
   readonly pin: ModelPin | undefined;
 }
@@ -715,6 +723,7 @@ export function actionExecutionOf(
   open: ReadonlyMap<string, EntryId>,
   intents: ReadonlySet<string>,
   pause: PauseMetadata | undefined,
+  rewoundAt?: number,
 ): ActionExecutionState {
   const unsatisfied: string[] = [];
 
@@ -768,7 +777,12 @@ export function actionExecutionOf(
     return { kind: 'idle' };
   }
 
-  // `unsatisfied` is non-empty only when `final` is defined.
+  // `unsatisfied` is non-empty only when `final` is defined. A copy that may be behind cannot show an
+  // intent written after it, so there no call can be said never to have started.
+  if (rewoundAt !== undefined && final!.seq < rewoundAt) {
+    return { kind: 'outstanding', neverStarted: [], outcomeUnknown: unsatisfied, rewoundAt };
+  }
+
   function covered(id: string): boolean {
     return intents.has(intentKey(final!.id, id));
   }
@@ -1043,6 +1057,7 @@ export type FoldedRecord =
   | ({ readonly kind: 'compaction' } & CompactionOp)
   | { readonly kind: 'state'; readonly state: ReducedState; readonly pin: ModelPin }
   | { readonly kind: 'action-intent'; readonly anchor: EntryId; readonly actionIds: readonly string[] }
+  | { readonly kind: 'rewound' }
   | FoldedRequest;
 
 /**
@@ -1067,6 +1082,8 @@ export interface SessionFold {
   justSettled: SettledRequest | undefined;
   /** The model the session's `state` records name; every one must name the same. */
   pin: ModelPin | undefined;
+  /** The seq of the latest `rewound` record; a floor past it forgets it. */
+  rewoundAt: number | undefined;
 }
 
 function createSessionFold(sessionId: string, floor: number): SessionFold {
@@ -1081,6 +1098,7 @@ function createSessionFold(sessionId: string, floor: number): SessionFold {
     resumed: undefined,
     justSettled: undefined,
     pin: undefined,
+    rewoundAt: undefined,
   };
 }
 
@@ -1129,6 +1147,11 @@ function raiseFloor(fold: SessionFold, floor: number, kept: ReadonlySet<string>)
 
   if (fold.resumed && fold.resumed.seq < floor) {
     fold.resumed = undefined;
+  }
+
+  // Everything it covered is gone too: a pending request, and a call still open, hold the floor.
+  if (fold.rewoundAt !== undefined && fold.rewoundAt < floor) {
+    fold.rewoundAt = undefined;
   }
 
   fold.floor = floor;
@@ -1228,6 +1251,24 @@ function foldIntent(fold: SessionFold, seq: number, record: Extract<FoldedRecord
   }
 }
 
+/**
+ * What was open below it may have gone on in the copy this one is behind: a pending request may have
+ * run, a pause may have been resumed. Calls are judged by `rewoundAt` when the spine is classified.
+ */
+function foldRewound(fold: SessionFold, seq: number): void {
+  const { pending } = fold.requests;
+  fold.rewoundAt = seq;
+
+  for (let index = 0; index < pending.length; ++index) {
+    pending[index] = { ...pending[index]!, rewoundAt: seq };
+  }
+
+  if (fold.state?.pause !== undefined) {
+    fold.state = { ...fold.state };
+    delete fold.state.pause;
+  }
+}
+
 /** Folds the record at `seq`. A record the fold refuses throws `SESSION_LOG_CORRUPT` and leaves the fold as it was. */
 export function applyRecord(fold: SessionFold, seq: number, record: FoldedRecord): void {
   let settled: SettledRequest | undefined;
@@ -1253,6 +1294,9 @@ export function applyRecord(fold: SessionFold, seq: number, record: FoldedRecord
       break;
     case 'action-intent':
       foldIntent(fold, seq, record);
+      break;
+    case 'rewound':
+      foldRewound(fold, seq);
       break;
     default: {
       // An unvalidated value cast in is a programmer error, not a corrupt log.
@@ -1291,7 +1335,7 @@ export function applyCompactionRecords(fold: SessionFold, records: readonly Comp
 
 /** The verdict on the spine's unanswered calls, which refuses a pause they do not match. */
 export function executionOf(fold: SessionFold): ActionExecutionState {
-  return actionExecutionOf(fold.spine.final(), fold.spine.open, fold.intents, fold.state?.pause);
+  return actionExecutionOf(fold.spine.final(), fold.spine.open, fold.intents, fold.state?.pause, fold.rewoundAt);
 }
 
 /** The checked fold of a read and its verdict on unanswered calls. */
@@ -1335,6 +1379,10 @@ function checkedFold(input: FoldInput): { fold: SessionFold; actionExecution: Ac
     throw corrupt('range-incomplete', message, { expected: head, found: fold.head, retainedFromSeq, head });
   }
 
+  if (input.rewound) {
+    applyRecord(fold, head + 1, { kind: 'rewound' });
+  }
+
   assertOrphansSettled(fold.requests);
 
   return { fold, actionExecution: executionOf(fold) };
@@ -1362,6 +1410,7 @@ export function foldSessionRecords(input: FoldInput): FoldResult {
     intents: fold.intents,
     retainedFromSeq: nextRetentionFloor(spine.entries, fold.head, requests.pending, requests.foreign),
     requests: { pending: requests.pending, settled: requests.settled },
+    rewoundAt: fold.rewoundAt,
     pin: fold.pin,
   };
 }

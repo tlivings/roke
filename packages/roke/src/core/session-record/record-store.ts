@@ -110,6 +110,13 @@ export interface SessionRead {
   readonly head: number;
   readonly floor: number;
   readonly rows: readonly StoredRow[];
+  /**
+   * Set while this copy of the session may be behind what an earlier owner committed (it came from a
+   * backup or an image that was not a handoff) and nothing has been appended to it since. The log
+   * writes a `rewound` record as the first row of its next append, and the store clears the mark in
+   * that append's commit. A store whose state cannot go back never sets it.
+   */
+  readonly rewound?: true;
 }
 
 export interface ListRequest {

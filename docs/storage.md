@@ -114,13 +114,13 @@ ranking:
 | | `sqliteStore`, `step` | a remote `RecordStore`, `turn` |
 |---|---|---|
 | **recovery granularity** | the last settled action | the last intent or checkpoint; unsafe calls settled since are reported unknown, idempotent ones re-run if a commit carried their decision, model calls since repeated |
-| **failure domain** | a process crash loses nothing committed; power loss as the row below; node or disk loss loses everything since the last slot image | node or disk loss loses at most the turn in flight |
+| **failure domain** | a process crash loses nothing committed; power loss as the row below; node or disk loss loses everything since the last slot image, and what that image shows as open is reported outcome unknown, never re-run | node or disk loss loses at most the turn in flight |
 | **power loss** | loses at most the `batch-start`, `result` and `batch-settled` commits after the last fsynced one; they fold as a crash before them. On macOS `fsync` does not flush the drive's cache, so there this covers an OS crash only | the store's own guarantee |
 | cost of a commit | a local transaction, fsynced unless it is a recovery point | a network round trip |
 | appends, a turn of 2 rounds of 1 unsafe call, after admission | 5 | 3 |
 | appends, the same turn with every executable idempotent, after admission | 5 | 1 |
 | exactly-once settlement of admitted requests | yes | yes |
-| at-most-once execution of non-idempotent executables | yes | yes |
+| at-most-once execution of non-idempotent executables | yes; across node loss, for the work the restored image holds ("Restoring a slot") | yes |
 | recovery is a fold: no re-run of recorded work | yes | yes |
 | fenced writers: no forks, no interleaving | yes | yes |
 
@@ -198,6 +198,10 @@ After a crash, the fold classifies an unanswered call:
 - A recorded result is reused; the action is not run again.
 - An executable declared idempotent may opt into safe re-execution.
 
+This reads the log the bodies ran against. In a slot restored from an image that may be older than
+that log, a missing intent proves nothing, and no open call runs: see
+[Restoring a slot](#restoring-a-slot).
+
 This deliberately does not claim exactly-once execution of external side effects. When a process
 dies between an effect and its recorded result, the only correct durable answer is that the
 outcome is unknown.
@@ -221,6 +225,46 @@ and evicts the actor here, so the next `recover()` or `send` can retry it.
 This makes request admission and deduplication durable. It does not erase the separate
 unknown-outcome case for an external side effect of an action.
 
+## Restoring a slot
+
+A slot whose file is missing is restored from its image in `Blobs`. What happens to the work that
+image shows as open depends on whether the image is a handoff.
+
+- **A handoff** is the image `sqliteStore`'s `closeSlot(slot)` or `close()` publishes, and so
+  `host.release(slot)`, `host.close()` and `harness.close()`. One restore may take it. That restore
+  is equivalent to restarting the process on the source's own disk: pending requests replay under
+  the rules above. The `restored` slot event says `handoff: true`.
+- **Any other restore** is of an image that may be older than the slot's last write: one from
+  `imageEveryMs`, `imageSlot` or `imageAll`, or a handoff another copy already took. The event says
+  `handoff: false`. Every session in it is *rewound*, and nothing that was open in the image is run.
+
+What each caller sees after a restore that took no handoff:
+
+| in the image | what happens | how it is seen, and what to do |
+|---|---|---|
+| a pending request, met by `recover()` or by a retry of its id | settled without running | result `failure`, `error.code` `REQUEST_OUTCOME_UNKNOWN`; notices `request settled` and `request outcome unknown`; a later retry gets the same settlement. Check the effects of its actions, then send it again under a new `requestId` |
+| an open call: with an intent or none, idempotent or not, a delegate's too | answered at the session's next turn; its body is not called | the answer is `error`, code `ACTION_OUTCOME_UNKNOWN`, naming the restore. The model decides whether to check, call again or ask |
+| a paused session | the pause is void, since its resume may have run on the lost node; its gated calls are open calls, as above | a resume fails `SESSION_NOT_PAUSED` with `details.rewoundAt`. Send a new message instead |
+| on a bare harness, a request id the image shows begun | refused | `REQUEST_OUTCOME_UNKNOWN`, as above |
+| a settled request | untouched | its stored settlement |
+
+A request admitted after the restore runs normally.
+
+**Not promised.** A turn that started and settled entirely after the last image is not in it, so the
+kernel cannot report it: a retry of its request id is a new request, and a new request may repeat
+its effect. An executable that must not repeat across node loss keys its effect on something its
+input fixes. A slot file put in place by anything but `sqliteStore` (Litestream, a copied file)
+is not a restore the kernel can see: it opens as if it were the original, and what it shows as open
+replays. A fork taken at a point inside an open exchange or a pause holds that state again, whatever
+the source has recorded since.
+
+**Reopening a slot that was closed.** A handoff says nothing more will be written to this file, so
+the next open of the file takes it back before serving: one read of the image pointer and one write.
+The sink must be reachable for that first touch. If another copy took the handoff first, the file is
+stale: its handle is fenced, claims fail `SESSION_FENCED`, and the message lists the files to delete
+for the slot to be restored from its image. A store opened without `blobs` on such a file refuses
+it, naming the file to delete if no node will restore the slot.
+
 ## Ownership boundary
 
 A deployment must route each slot to exactly one active writer. Slot epochs detect a second
@@ -232,15 +276,20 @@ Moving a slot is therefore a control-plane operation:
 
 ```text
 stop routing to the old owner
-  → host.release(slot): drain work, publish a final image, close the slot's handle
+  → host.release(slot): drain work, close the slot's handle, publish its image as a handoff
     (or release, then detach the volume)
   → transfer ownership, with a lease epoch above the old owner's
   → restore or attach on the new owner, opened under that epoch (slotEpoch)
   → resume routing
 ```
 
-A restarted old owner, which reopens its stale file, is fenced on lineage: the new owner's
-restore minted a new lineage, and the host images it as soon as it restores the slot. A slot
+The restore that takes the handoff replays what the slot owed. A restore of any other image reports
+it as unknown ([Restoring a slot](#restoring-a-slot)), so check that the release's `image` says
+`handoff: true` before moving on.
+
+A restarted old owner, which reopens its stale file, is fenced on lineage: the new owner's restore
+put its own lineage on the pointer when it took the handoff, or puts it there with its first image,
+which the host takes as soon as it restores the slot. A slot
 opened under `slotEpoch` takes the larger of it and one past the file's epoch, so the lease epoch
 keeps image keys unique across lease holders and orders `claimedBy`, and the floor decides between
 handles on one disk; a restarted ex-owner can tie on the epoch and is refused by the lineage
@@ -287,6 +336,11 @@ optional record key to a column.
 | a record at another `v` | `RECORD_VERSION_UNSUPPORTED` (`details.found`, `details.supported`) |
 | a record at its own `v` with a key it does not define | `RECORD_VERSION_UNSUPPORTED` (`details.unknownKeys`): a newer release wrote it; read it with that release or a newer one. Releases 0.1.0 to 0.1.2 report this as `VALIDATION_FAILED`, "Unrecognized key" |
 | a record at its own `v` with a `kind`, `entry`, `op` or enum value it does not know, or any other fault | `VALIDATION_FAILED` |
+
+So a release before the `rewound` record (0.1.0 to 0.1.2) refuses a session that holds one with
+`VALIDATION_FAILED`. Those releases also ignore `handoff` on an image pointer and its sidecar file,
+so they would replay a restored image's open work: do not run one on a slot a later release has
+closed or restored.
 
 An unknown key inside a decision's action, or in a settled request's `result`, its `metadata` or its
 `error`, is stripped, not refused, so an older reader drops it in silence.
@@ -350,6 +404,12 @@ real store (a `Proxy`), so a store must work through such a view. What the kerne
   lineage }`, whose position is greater than the session's previous commit's in the same lineage.
   Order across sessions is not asked: `sqliteStore`'s positions are its slot's commit order, a
   property of that store.
+
+- **`read(sessionId)`** sets `rewound: true` while this copy of the session may be behind what an
+  earlier owner committed (it came from a backup that may be older than the last write) and nothing
+  has been appended to it since. The log then writes a `rewound` record as the first row of its next
+  append, and the store clears the mark in that append's commit. A store whose state cannot go back
+  never sets it; one restored from a backup without setting it lets finished work run again.
 
 A store without multi-row transactions commits an append in two steps:
 

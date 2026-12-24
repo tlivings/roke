@@ -4,7 +4,7 @@ import type { JsonObject, JsonValue, ModelPin, ReducedState, SessionRecord, Sess
 import type { Message } from '../chat/index.js';
 import { inputBlocks } from '../chat/index.js';
 import { messageOf, roleOf } from '../chat/transcript.js';
-import { applyRecord, foldSession, foldSessionRecords, intentKey, liveSpine, nextRetentionFloor, pinnedOf, actionExecutionOf } from './session-fold.js';
+import { applyRecord, foldSession, foldSessionRecords, intentKey, isSteerable, liveSpine, nextRetentionFloor, pinnedOf, actionExecutionOf } from './session-fold.js';
 import type { EntryBody, FoldResult, SessionFold, SessionLogCorruptReason, ActionExecutionState } from './session-fold.js';
 import {
   admitted,
@@ -46,7 +46,7 @@ function fold(records: readonly SessionRecord[], overrides: FoldOverrides = {}):
   const live = sessionOf(records, overrides);
 
   // Every spine the fold accepts is a case for classifying its open calls again from the live spine.
-  expect(actionExecutionOf(live.spine.final(), live.spine.open, live.intents, live.state?.pause)).toEqual(folded.actionExecution);
+  expect(actionExecutionOf(live.spine.final(), live.spine.open, live.intents, live.state?.pause, live.rewoundAt)).toEqual(folded.actionExecution);
 
   return folded;
 }
@@ -1111,7 +1111,7 @@ describe('tool execution state (§5.3)', () => {
     const live = sessionOf(records);
 
     expect(folded.intents).toEqual(new Set([intentKey('2', 't1')]));
-    expect(actionExecutionOf(live.spine.final(), live.spine.open, live.intents, live.state?.pause)).toEqual(folded.actionExecution);
+    expect(actionExecutionOf(live.spine.final(), live.spine.open, live.intents, live.state?.pause, live.rewoundAt)).toEqual(folded.actionExecution);
     expect(actionExecutionOf(live.spine.final(), live.spine.open, new Set(), live.state?.pause)).toEqual({ kind: 'outstanding', neverStarted: ['t1', 't2'], outcomeUnknown: [] });
     expect(actionExecutionOf(live.spine.final(), new Map(), live.intents, undefined)).toEqual({ kind: 'idle' });
     expect(actionExecutionOf(undefined, new Map(), new Set(), undefined)).toEqual({ kind: 'idle' });
@@ -1866,5 +1866,59 @@ describe('requests', () => {
 
     applyRecord(stateFold, 6, settled('req-orphan'));
     expect(stateFold.requests.orphanAttempts.has('req-orphan')).toBe(false);
+  });
+});
+
+describe('a rewound record', () => {
+  const REWOUND: SessionRecordBody = { kind: 'rewound' };
+  const PAUSE: PersistedPause = { reason: 'immediate', timestamp: 1, calls: [{ actionId: 't1', actionName: 'refund', actionInput: {} }], terminationMessage: 'approve?' };
+
+  test('flags every request pending below it and none admitted after it, and settles nothing', () => {
+    const folded = fold(log(admitted('a'), admitted('b'), settled('b'), admitted('c'), REWOUND, admitted('d')));
+
+    expect(folded.requests.pending.map((request) => [request.requestId, request.rewoundAt])).toEqual([['a', 5], ['c', 5], ['d', undefined]]);
+    expect([...folded.requests.settled.keys()]).toEqual(['b']);
+    expect(folded.rewoundAt).toBe(5);
+  });
+
+  test('voids a pause and keeps the rest of the state, so the gated call is outcome unknown', () => {
+    const folded = fold(log(msg(userText('go')), msg(assistantToolUse(['t1', 'refund'])), stateWith({ pause: PAUSE, sessionState: { kept: 1 } }), REWOUND));
+
+    expect(folded.state).toEqual({ sessionState: { kept: 1 }, retainedFromSeq: 1 });
+    expect(folded.actionExecution).toEqual({ kind: 'outstanding', neverStarted: [], outcomeUnknown: ['t1'], rewoundAt: 4 });
+  });
+
+  test('makes every open call of the decision below it outcome unknown, with an intent or without', () => {
+    const intent: SessionRecordBody = { kind: 'action-intent', anchor: '2', actionIds: ['t1'] };
+    const calls = [msg(userText('go')), msg(assistantToolUse(['t1', 'pay'], ['t2', 'look'], ['t3', 'pay'])), intent, result('t3', 'paid')];
+
+    expect(fold(log(...calls)).actionExecution).toEqual({ kind: 'outstanding', neverStarted: ['t2'], outcomeUnknown: ['t1'] });
+    expect(fold(log(...calls, REWOUND)).actionExecution).toEqual({ kind: 'outstanding', neverStarted: [], outcomeUnknown: ['t1', 't2'], rewoundAt: 5 });
+  });
+
+  test('leaves the calls of a later decision to be judged by their intents', () => {
+    const folded = fold(log(msg(userText('go')), REWOUND, msg(assistantToolUse(['t1', 'pay']))));
+
+    expect(folded.actionExecution).toEqual({ kind: 'outstanding', neverStarted: ['t1'], outcomeUnknown: [] });
+  });
+
+  test('a read marked `rewound` folds as the same records with the record at head + 1', () => {
+    const records = log(admitted('a'), msg(userText('go'), 'a'), msg(assistantToolUse(['t1', 'refund'])), stateWith({ pause: PAUSE }));
+    const written = log(admitted('a'), msg(userText('go'), 'a'), msg(assistantToolUse(['t1', 'refund'])), stateWith({ pause: PAUSE }), REWOUND);
+
+    expect(foldSessionRecords({ records, head: 4, retainedFromSeq: 1, sessionId: 's1', rewound: true })).toEqual(fold(written));
+  });
+
+  test('is forgotten once the floor passes it', () => {
+    const records = log(msg(userText('old')), REWOUND, msg(userText('new')), msg(assistantText('ok')), compact({ drop: ['1'] }), state({ retainedFromSeq: 3 }));
+
+    expect(fold(records).rewoundAt).toBeUndefined();
+  });
+
+  test('a flagged steer is not steerable: folding it into a turn would run it again', () => {
+    const steering: SessionRecordBody = { ...admitted('a'), deliver: 'steer' } as SessionRecordBody;
+
+    expect(fold(log(steering)).requests.pending.map(isSteerable)).toEqual([true]);
+    expect(fold(log(steering, REWOUND)).requests.pending.map(isSteerable)).toEqual([false]);
   });
 });

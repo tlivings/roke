@@ -16,10 +16,10 @@
 
 import { Database, isPrimaryKeyViolation } from './sqlite.js';
 import type { Statement } from './sqlite.js';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { CoreErrors, toRuntimeError } from '../core/index.js';
 import type { Appended, AppendRequest, BranchKind, BranchOrigin, ListRequest, EntryId, NewSession, PrunedRecords, RecordStore, SearchableText, SearchHit, SessionClaim, SessionMeta, SessionRead } from '../core/index.js';
 import { timeout } from '../runtime/index.js';
@@ -125,14 +125,14 @@ function openSlotFile(path: string): Database {
 
     if (version !== SLOT_SCHEMA_VERSION && (version !== 0 || tables > 0)) {
       throw SessionErrors.SLOT_SCHEMA_MISMATCH.create(
-        `slot file ${path} is at schema version ${version}; this kernel reads only version ${SLOT_SCHEMA_VERSION}. Delete the file and any image of it so the slot is rebuilt`,
+        `slot file ${path} is at schema version ${version}; this kernel reads only version ${SLOT_SCHEMA_VERSION}. Another Roke release wrote it: keep the file and its images, which hold the slot's sessions, and open them with a release whose SLOT_SCHEMA_VERSION is ${version}`,
         { path, found: version, expected: SLOT_SCHEMA_VERSION },
       );
     }
 
     if (version === SLOT_SCHEMA_VERSION && pageSize !== SLOT_PAGE_SIZE) {
       throw SessionErrors.SLOT_SCHEMA_MISMATCH.create(
-        `slot file ${path} has ${pageSize}-byte pages; this kernel reads only ${SLOT_PAGE_SIZE}-byte pages. Delete the file and any image of it so the slot is rebuilt`,
+        `slot file ${path} has ${pageSize}-byte pages; this kernel reads only ${SLOT_PAGE_SIZE}-byte pages. Another Roke release wrote it: keep the file and its images, which hold the slot's sessions, and open them with a release that uses ${pageSize}-byte pages`,
         { path, foundPageSize: pageSize, expectedPageSize: SLOT_PAGE_SIZE },
       );
     }
@@ -210,6 +210,17 @@ export interface SlotImagePointer {
   readonly epoch: number;
   readonly head: number;
   readonly lineage: number;
+  /**
+   * Nothing was written after the image, and nothing will be before this is taken off: the slot was
+   * closed as it was imaged. One restore may take it, and then replays as a restart on the same disk.
+   */
+  readonly handoff?: true;
+  /** The epoch of the handle that last took a handoff back. It makes each take-back's bytes, and so its tag, new to a sink that tags by content. */
+  readonly takenBack?: number;
+}
+
+function pointerBytes(pointer: SlotImagePointer): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(pointer));
 }
 
 function parsePointer(bytes: Uint8Array): SlotImagePointer {
@@ -219,14 +230,20 @@ function parsePointer(bytes: Uint8Array): SlotImagePointer {
     throw new Error('slot image pointer is not an object');
   }
 
-  const { key, epoch, head, lineage } = parsed as Record<string, unknown>;
+  const { key, epoch, head, lineage, handoff } = parsed as Record<string, unknown>;
 
   if (typeof key !== 'string' || !Number.isInteger(epoch) || !Number.isInteger(head) || !Number.isInteger(lineage)) {
     throw new Error('slot image pointer is missing key, epoch, head, or lineage');
   }
 
-  return { key, epoch: epoch as number, head: head as number, lineage: lineage as number };
+  return { key, epoch: epoch as number, head: head as number, lineage: lineage as number, ...(handoff === true ? { handoff } : {}) };
 }
+
+/**
+ * `meta` holds one key per session an unclean restore left marked, `rewound:<session id>`, until the
+ * session's first append: a mark per session, so one never written since stays marked through later images.
+ */
+const REWOUND_PREFIX = 'rewound:';
 
 /** 48 random bits: a safe integer, so it lives in `meta.value` and survives JSON. */
 function newLineage(): number {
@@ -235,19 +252,55 @@ function newLineage(): number {
   return bytes.reduce((value, byte) => value * 256 + byte, 0);
 }
 
-/** Runs before the rename, so no file ever runs under the image's lineage; opened bare, so no epoch is claimed. */
-function startLineage(path: string, pointer: SlotImagePointer): void {
+/**
+ * Runs before the rename, so no file ever runs under the image's lineage; opened bare, so no epoch is
+ * claimed. Unless the restore took a handoff, every session is marked: the image may be behind it.
+ */
+function startLineage(path: string, pointer: SlotImagePointer, lineage: number, handoff: boolean): void {
   const db = new Database(path);
 
   try {
     db.inTransaction(() => {
-      db.runOnce('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', 'lineage', newLineage());
+      db.runOnce('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', 'lineage', lineage);
       db.runOnce('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', 'restored_from', pointer.lineage);
       db.runOnce('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', 'restored_at', pointer.head);
+
+      if (!handoff) {
+        db.runOnce(`INSERT OR REPLACE INTO meta (key, value) SELECT '${REWOUND_PREFIX}' || session_id, head FROM sessions`);
+      }
     });
   }
   finally {
     db.close();
+  }
+}
+
+/** Present from before a handoff is published until the slot's next open on this disk has taken it back. */
+function handoffPath(path: string): string {
+  return `${path}.handoff`;
+}
+
+/** On stable storage, name included, when it returns. */
+function writeDurably(path: string, text: string): void {
+  const temp = `${path}.tmp-${crypto.randomUUID()}`;
+  const file = openSync(temp, 'w');
+
+  try {
+    writeSync(file, text);
+    fsyncSync(file);
+  }
+  finally {
+    closeSync(file);
+  }
+
+  renameSync(temp, path);
+  const directory = openSync(dirname(path), 'r');
+
+  try {
+    fsyncSync(directory);
+  }
+  finally {
+    closeSync(directory);
   }
 }
 
@@ -272,15 +325,17 @@ function isOlderImage(image: { epoch: number; head: number }, than: SlotImagePoi
 }
 
 export type SlotImageResult =
-  | { readonly kind: 'imaged'; readonly slot: number; readonly key: string }
+  /** `handoff` is set when the slot was closed as it was imaged, so the next restore replays what it owes. */
+  | { readonly kind: 'imaged'; readonly slot: number; readonly key: string; readonly handoff?: true }
   | { readonly kind: 'fenced'; readonly slot: number; readonly epoch: number; readonly claimedBy: number }
   | { readonly kind: 'failed'; readonly slot: number; readonly error: unknown };
 
 /** Ids, counts and keys only. After `fenced`, this log's writes to the slot are refused until the handle is closed. */
 export type SlotEvent =
   | { readonly kind: 'claimed'; readonly slot: number; readonly epoch: number }
-  | { readonly kind: 'restored'; readonly slot: number; readonly key: string; readonly epoch: number; readonly head: number }
-  | { readonly kind: 'imaged'; readonly slot: number; readonly key: string }
+  /** Without `handoff` the image may be older than the slot's last write: what it shows as open is reported outcome unknown, not run. */
+  | { readonly kind: 'restored'; readonly slot: number; readonly key: string; readonly epoch: number; readonly head: number; readonly handoff: boolean }
+  | { readonly kind: 'imaged'; readonly slot: number; readonly key: string; readonly handoff?: true }
   | { readonly kind: 'fenced'; readonly slot: number; readonly epoch: number; readonly claimedBy: number }
   /** An image whose result is `failed`; a fence reports `fenced`. */
   | { readonly kind: 'image failed'; readonly slot: number; readonly code: string; readonly error: string }
@@ -290,6 +345,13 @@ export type SlotEvent =
   | { readonly kind: 'change unreadable'; readonly slot: number; readonly position: number; readonly sessionId: string; readonly rowKind: string; readonly cause: UnreadableCause }
   /** An `observe` listener threw and was removed, as `harness.observe` drops a throwing listener. */
   | { readonly kind: 'observer dropped'; readonly slot: number; readonly error: string };
+
+interface PublishedImage {
+  readonly key: string;
+  /** False when the pointer already said this. */
+  readonly published: boolean;
+  readonly handoff: boolean;
+}
 
 /** Bounds each `Blobs` call, so a hung sink cannot hold a slot open or a shutdown back. */
 export interface BlobsBound {
@@ -310,6 +372,8 @@ export interface PruneImagesOptions extends BlobsBound {
 }
 
 const DEFAULT_BLOB_TIMEOUT_MS = 30_000;
+// A lost swap is a restore, or this file's own late publish, landing first: neither can happen twice.
+const TAKE_BACK_ATTEMPTS = 3;
 // Each slot's pointer swap is independent of the others.
 const BLOB_CONCURRENCY = 4;
 // Reads only: a write must always look, or it would create an empty slot over an image published inside the window.
@@ -419,6 +483,9 @@ class Slot {
   readonly restoredAt: number | undefined;
   /** Once set, this handle writes nothing. */
   fencedBy: number | undefined;
+  private fenceCause: string | undefined;
+  /** Some session may still carry a restore's mark, so reads look for it; false for every other file, which pays one test. */
+  private readonly marked: boolean;
   /** The head this handle last saw the pointer hold, so an unchanged slot images with no `Blobs` call. The epoch is the handle's own. */
   imaged: { head: number; key: string } | undefined;
   private readonly report: (event: SlotEvent) => void;
@@ -483,6 +550,7 @@ class Slot {
           lineage: this.stmtMeta.get('lineage')!.value,
           restoredFrom: this.restoredMeta('restored_from'),
           restoredAt: this.restoredMeta('restored_at'),
+          marked: this.db.getOnce(`SELECT 1 FROM meta WHERE key >= '${REWOUND_PREFIX}' AND key < 'rewound;' LIMIT 1`) !== null,
           oldestTombstoneAt: this.readOldestTombstone(),
         };
       });
@@ -491,6 +559,7 @@ class Slot {
       this.lineage = init.lineage;
       this.restoredFrom = init.restoredFrom;
       this.restoredAt = init.restoredAt;
+      this.marked = init.marked;
       this.oldestTombstoneAt = init.oldestTombstoneAt;
     }
     catch (error) {
@@ -731,6 +800,10 @@ class Slot {
 
     const rows = this.stmtReadRecords.all(sessionId, row.floor);
 
+    if (this.marked && this.stmtMeta.get(`${REWOUND_PREFIX}${sessionId}`) !== null) {
+      return { head: row.head, floor: row.floor, rows, rewound: true };
+    }
+
     return { head: row.head, floor: row.floor, rows };
   }
 
@@ -758,9 +831,10 @@ class Slot {
   }
 
   /** Refuses every later write through this handle; reported once per claim found. */
-  fence(claimedBy: number): Error {
+  fence(claimedBy: number, cause?: string): Error {
     if (this.fencedBy !== claimedBy) {
       this.fencedBy = claimedBy;
+      this.fenceCause = cause;
       this.report({ kind: 'fenced', slot: this.index, epoch: this.epoch, claimedBy });
     }
 
@@ -768,7 +842,7 @@ class Slot {
   }
 
   fencedError(claimedBy: number): Error {
-    return SessionErrors.SLOT_FENCED.create(`slot ${this.index} was claimed by epoch ${claimedBy}; this log holds epoch ${this.epoch}`, { slot: this.index, epoch: this.epoch, claimedBy });
+    return SessionErrors.SLOT_FENCED.create(`slot ${this.index} was claimed by epoch ${claimedBy}; this log holds epoch ${this.epoch}${this.fenceCause === undefined ? '' : `: ${this.fenceCause}`}`, { slot: this.index, epoch: this.epoch, claimedBy });
   }
 
   private tryMoveSession(sessionId: string, request: AppendRequest): { readonly ok: true; readonly floor: number } | { readonly ok: false; readonly error: Error } {
@@ -797,6 +871,11 @@ class Slot {
   private writeMovedCommit(sessionId: string, request: AppendRequest, currentFloor: number): { position: number; pruned: PrunedRecords | undefined } {
     const { rows, floor, at } = request;
     const head = rows[rows.length - 1]!.seq;
+
+    // With the append, whose first row is the log's `rewound` record: the two land or roll back together.
+    if (this.marked) {
+      this.db.query('DELETE FROM meta WHERE key = ?').run(`${REWOUND_PREFIX}${sessionId}`);
+    }
 
     for (const staged of rows) {
       this.stmtInsertRecord.run(sessionId, staged.seq, staged.kind, staged.stored);
@@ -1109,6 +1188,8 @@ class Slot {
     for (const table of ['records', 'text_rows']) {
       this.db.query(`DELETE FROM ${table} WHERE session_id IN (SELECT value FROM json_each(?))`).run(named);
     }
+
+    this.db.query(`DELETE FROM meta WHERE key IN (SELECT '${REWOUND_PREFIX}' || value FROM json_each(?))`).run(named);
   }
 
   /** Transitive, parents before children. */
@@ -1266,8 +1347,10 @@ export class SqliteStore implements RecordStore {
   private readonly slotEpoch: ((slot: number) => number | Promise<number>) | undefined;
   private readonly restores = new Map<number, Promise<void>>();
   private readonly restoreMisses = new Map<number, number>();
+  /** Opens waiting on their file's handoff: the handle serves nobody until it is settled. */
+  private readonly takingBack = new Map<number, Promise<Slot>>();
   /** Each slot's latest `imageSlot`, which the next one chains behind. */
-  private readonly imaging = new Map<number, Promise<string>>();
+  private readonly imaging = new Map<number, Promise<PublishedImage>>();
   private readonly listeners = new Set<(event: SlotEvent) => void>();
 
   constructor(options: SqliteStoreOptions) {
@@ -1472,14 +1555,20 @@ export class SqliteStore implements RecordStore {
     }
   }
 
-  /** A slot that could not be imaged is reported, not thrown, so the rest still shut down. */
+  /**
+   * Closes every open slot as `closeSlot` does, handing each off. A slot that could not be imaged is
+   * reported, not thrown, so the rest still shut down.
+   */
   async close(bound?: BlobsBound): Promise<SlotImageResult[]> {
     for (const slot of this.files) {
       slot?.checkpoint();
     }
 
     try {
-      return await this.imageAll(bound);
+      const open = this.files.flatMap((slot, index) => (slot ? [index] : []));
+      const closed = await inParallel(open, BLOB_CONCURRENCY, (index) => this.closeSlot(index, bound));
+
+      return closed.filter((result) => result !== undefined);
     }
     finally {
       await Promise.allSettled([...this.closingSlots.values()].map((entry) => entry.promise));
@@ -1489,7 +1578,9 @@ export class SqliteStore implements RecordStore {
 
   /**
    * Checkpoints, images and closes one slot's handle while the others keep serving; the next touch
-   * reopens it. A slot with no open handle resolves `undefined`, as does any slot without blobs.
+   * reopens it. The image is a handoff: the handle is retired first, so nothing is written after it,
+   * and a later open of this file takes the handoff back before it writes. A slot with no open handle
+   * resolves `undefined`, as does any slot without blobs.
    */
   async closeSlot(index: number, bound?: BlobsBound): Promise<SlotImageResult | undefined> {
     this.requireSlotIndex(index);
@@ -1534,22 +1625,23 @@ export class SqliteStore implements RecordStore {
    * since this handle last saw the pointer is not read again: it has published nothing a fence
    * would refuse. Calls on one slot run one after another, each after the one before it.
    */
-  imageSlot(index: number, bound?: BlobsBound): Promise<string> {
-    return this.imageSlotWith(index, bound, undefined);
+  async imageSlot(index: number, bound?: BlobsBound): Promise<string> {
+    return (await this.imageSlotWith(index, bound, undefined)).key;
   }
 
-  private imageSlotWith(index: number, bound: BlobsBound | undefined, targetSlot: Slot | undefined): Promise<string> {
+  /** With a `retiring` handle, already out of `files`, the image is a handoff. */
+  private imageSlotWith(index: number, bound: BlobsBound | undefined, retiring: Slot | undefined): Promise<PublishedImage> {
     const previous = this.imaging.get(index) ?? Promise.resolve();
     const next = previous
       .catch(() => undefined)
-      .then(() => this.imageSlotNow(index, bound, targetSlot))
-      .catch((error: unknown) => this.imageFailed(index, error, targetSlot))
-      .then(({ key, published }) => {
-        if (published) {
-          this.report({ kind: 'imaged', slot: index, key });
+      .then(() => this.imageSlotNow(index, bound, retiring))
+      .catch((error: unknown) => this.imageFailed(index, error, retiring))
+      .then((image) => {
+        if (image.published) {
+          this.report({ kind: 'imaged', slot: index, key: image.key, ...(image.handoff ? { handoff: true } : {}) });
         }
 
-        return key;
+        return image;
       });
     this.imaging.set(index, next);
     const cleanup = (): void => {
@@ -1576,10 +1668,16 @@ export class SqliteStore implements RecordStore {
     throw error;
   }
 
-  private async imageSlotNow(index: number, bound: BlobsBound | undefined, targetSlot?: Slot): Promise<{ key: string; published: boolean }> {
-    const blobs = this.requireBlobs();
+  private async imageSlotNow(index: number, bound: BlobsBound | undefined, retiring?: Slot): Promise<PublishedImage> {
     const closing = this.closingSlots.get(index);
-    const slot = targetSlot ?? (!closing?.doneImaging ? closing?.slot : undefined) ?? await this.openSlot(index);
+    const slot = retiring ?? (!closing?.doneImaging ? closing?.slot : undefined) ?? await this.openSlot(index);
+
+    return this.imageHandle(slot, bound, retiring !== undefined);
+  }
+
+  private async imageHandle(slot: Slot, bound: BlobsBound | undefined, retired: boolean): Promise<PublishedImage> {
+    const blobs = this.requireBlobs();
+    const { index } = slot;
 
     if (slot.fencedBy !== undefined) {
       throw slot.fencedError(slot.fencedBy);
@@ -1587,8 +1685,8 @@ export class SqliteStore implements RecordStore {
 
     slot.expireTombstones();
 
-    if (slot.imaged?.head === slot.meta('head')) {
-      return { key: slot.imaged.key, published: false };
+    if (!retired && slot.imaged?.head === slot.meta('head')) {
+      return { key: slot.imaged.key, published: false, handoff: false };
     }
 
     const current = await bounded(bound, () => blobs.get(pointerKey(index)));
@@ -1598,12 +1696,42 @@ export class SqliteStore implements RecordStore {
       throw slot.fence(pointer.epoch);
     }
 
-    if (pointer && pointer.epoch === slot.epoch && pointer.head === slot.meta('head')) {
-      slot.imaged = { head: pointer.head, key: pointer.key };
+    const unchanged = pointer?.epoch === slot.epoch && pointer.head === slot.meta('head') ? pointer : undefined;
+    const { key, head } = unchanged ?? await this.putImage(slot, bound);
+    const handoff = retired && this.handOff(slot, head);
 
-      return { key: pointer.key, published: false };
+    if (unchanged && !handoff) {
+      slot.imaged = { head, key };
+
+      return { key, published: false, handoff };
     }
 
+    const advanced = pointerBytes({ key, epoch: slot.epoch, head, lineage: slot.lineage, ...(handoff ? { handoff } : {}) });
+    await bounded(bound, () => blobs.put(pointerKey(index), advanced, { ifMatch: current?.tag ?? NO_BLOB }));
+    slot.imaged = { head, key };
+
+    return { key, published: true, handoff };
+  }
+
+  /**
+   * Leaves the sidecar, then says whether the image still holds everything this file does. In that order:
+   * another process opening the file claims its epoch and then looks for the sidecar, so either this
+   * sees the claim and publishes no handoff, or that process sees the sidecar and takes it back. A
+   * sidecar with no handoff published costs the next open one pointer write.
+   */
+  private handOff(slot: Slot, head: number): boolean {
+    if (this.dir === IN_MEMORY) {
+      return false;
+    }
+
+    writeDurably(handoffPath(this.slotPath(slot.index)), JSON.stringify({ lineage: slot.lineage }));
+
+    return slot.meta('epoch') === slot.epoch && slot.meta('head') === head;
+  }
+
+  private async putImage(slot: Slot, bound: BlobsBound | undefined): Promise<{ key: string; head: number }> {
+    const blobs = this.requireBlobs();
+    const { index } = slot;
     const { bytes: image, head } = await this.takeImage(index, slot, bound?.signal);
     const key = imageKey(index, slot.epoch, head);
     // A retry after a failed pointer swap finds its own image here; refusing it would wedge every
@@ -1623,11 +1751,7 @@ export class SqliteStore implements RecordStore {
       }
     }
 
-    const advanced = new TextEncoder().encode(JSON.stringify({ key, epoch: slot.epoch, head, lineage: slot.lineage }));
-    await bounded(bound, () => blobs.put(pointerKey(index), advanced, { ifMatch: current?.tag ?? NO_BLOB }));
-    slot.imaged = { head, key };
-
-    return { key, published: true };
+    return { key, head };
   }
 
   private report(event: SlotEvent): void {
@@ -1654,15 +1778,18 @@ export class SqliteStore implements RecordStore {
 
     const open = this.files.flatMap((slot, index) => (slot ? [index] : []));
 
-    return inParallel(open, BLOB_CONCURRENCY, (index) => this.imageOne(index, bound));
+    // A slot closed since the list was made is not imaged: that would reopen it and take its handoff back.
+    const images = await inParallel(open, BLOB_CONCURRENCY, async (index) => (this.files[index] ? this.imageOne(index, bound) : undefined));
+
+    return images.filter((image) => image !== undefined);
   }
 
   private imageOne(index: number, bound: BlobsBound | undefined, targetSlot?: Slot, onSettled?: () => void): Promise<SlotImageResult> {
     return this.imageSlotWith(index, bound, targetSlot).then(
-      (key): SlotImageResult => {
+      ({ key, handoff }): SlotImageResult => {
         onSettled?.();
 
-        return { kind: 'imaged', slot: index, key };
+        return { kind: 'imaged', slot: index, key, ...(handoff ? { handoff } : {}) };
       },
       (error: unknown): SlotImageResult => {
         onSettled?.();
@@ -1785,7 +1912,7 @@ export class SqliteStore implements RecordStore {
 
     await this.restoreIfMissing(index);
 
-    return this.slot(index, this.slotEpoch ? await epochFloor(this.slotEpoch, index) : 0);
+    return this.openFile(index, this.slotEpoch ? await epochFloor(this.slotEpoch, index) : 0);
   }
 
   private missedRecently(index: number): boolean {
@@ -1838,6 +1965,8 @@ export class SqliteStore implements RecordStore {
     }
 
     const path = this.slotPath(index);
+    const lineage = newLineage();
+    const handoff = pointer.handoff === true && await this.takeHandoff(index, pointer, current.tag, lineage);
     // Clean any stale legacy restore journal left by an earlier crash.
     rmSync(`${path}.restoring-journal`, { force: true });
     const temp = `${path}.restoring-${crypto.randomUUID()}`;
@@ -1850,7 +1979,13 @@ export class SqliteStore implements RecordStore {
         return;
       }
 
-      startLineage(temp, pointer);
+      startLineage(temp, pointer, lineage, handoff);
+
+      // A write-ahead log or a sidecar a deleted file left behind belongs to that file, not to this one.
+      for (const leftover of [`${path}-wal`, `${path}-shm`, handoffPath(path)]) {
+        rmSync(leftover, { force: true });
+      }
+
       renameSync(temp, path);
       moved = true;
     }
@@ -1862,22 +1997,122 @@ export class SqliteStore implements RecordStore {
       }
     }
 
-    this.report({ kind: 'restored', slot: index, key: pointer.key, epoch: pointer.epoch, head: pointer.head });
+    this.report({ kind: 'restored', slot: index, key: pointer.key, epoch: pointer.epoch, head: pointer.head, handoff });
   }
 
-  private slot(index: number, epochFloor: number): Slot {
+  /** One restore takes a handoff: the swap puts this copy's lineage on the pointer and the mark off it. The loser restores as from any other image. */
+  private async takeHandoff(index: number, { key, epoch, head }: SlotImagePointer, tag: string, lineage: number): Promise<boolean> {
+    const blobs = this.requireBlobs();
+
+    try {
+      await bounded(undefined, () => blobs.put(pointerKey(index), pointerBytes({ key, epoch, head, lineage }), { ifMatch: tag }));
+
+      return true;
+    }
+    catch (error) {
+      if (!CoreErrors.BLOB_PRECONDITION_FAILED.is(error)) {
+        throw error;
+      }
+
+      return false;
+    }
+  }
+
+  /** The handle claims the file's epoch first and looks for a handoff second, the other half of `handOff`'s order. */
+  private openFile(index: number, epochFloor: number): Slot | Promise<Slot> {
     const open = this.files[index];
 
     if (open) {
       return open;
     }
 
+    const pending = this.takingBack.get(index);
+
+    if (pending) {
+      return pending;
+    }
+
     const created = new Slot(index, this.slotPath(index), this.slots, (event) => this.report(event), this.now, this.tombstoneRetentionMs, this.retention, epochFloor);
     this.restoreMisses.delete(index);
-    this.files[index] = created;
-    this.report({ kind: 'claimed', slot: index, epoch: created.epoch });
 
-    return created;
+    if (this.dir === IN_MEMORY || !existsSync(handoffPath(this.slotPath(index)))) {
+      this.files[index] = created;
+      this.report({ kind: 'claimed', slot: index, epoch: created.epoch });
+
+      return created;
+    }
+
+    this.report({ kind: 'claimed', slot: index, epoch: created.epoch });
+    const taking = this.takeBack(created)
+      .then(() => {
+        this.files[index] = created;
+
+        return created;
+      }, (error: unknown) => {
+        created.close();
+        throw error;
+      })
+      .finally(() => {
+        this.takingBack.delete(index);
+      });
+    this.takingBack.set(index, taking);
+
+    return taking;
+  }
+
+  /**
+   * Before the handle writes a record: this file was handed off as it closed, and a restore may take
+   * that handoff as long as the pointer says so. This swap and a restorer's race on one tag, so one wins.
+   * The pointer is always replaced, even when it shows no handoff: a publish that timed out may still land,
+   * and must find another tag. With no pointer to replace, the slot is imaged to put one there.
+   */
+  private async takeBack(slot: Slot): Promise<void> {
+    const { index } = slot;
+    const path = this.slotPath(index);
+
+    if (!this.blobs) {
+      throw new Error(`slot ${index} was handed off to its image store when it closed (${handoffPath(path)}), and this store has no \`blobs\` to take the handoff back with. Open it with the \`blobs\` it was closed with, or delete ${handoffPath(path)} if no node will restore the slot from its image`);
+    }
+
+    for (let attempt = 1; ; ++attempt) {
+      try {
+        await this.swapBack(slot, this.blobs);
+        break;
+      }
+      catch (error) {
+        if (!CoreErrors.BLOB_PRECONDITION_FAILED.is(error) || attempt === TAKE_BACK_ATTEMPTS) {
+          throw error;
+        }
+      }
+    }
+
+    // A fenced file keeps its sidecar, so every later open of it is fenced too.
+    if (slot.fencedBy === undefined) {
+      rmSync(handoffPath(path), { force: true });
+    }
+  }
+
+  private async swapBack(slot: Slot, blobs: Blobs): Promise<void> {
+    const { index } = slot;
+    const current = await bounded(undefined, () => blobs.get(pointerKey(index)));
+
+    if (!current) {
+      await this.imageHandle(slot, undefined, false);
+
+      return;
+    }
+
+    const pointer = parsePointer(current.bytes);
+
+    if (!slot.ownsPointer(pointer)) {
+      const path = this.slotPath(index);
+      slot.fence(pointer.epoch, `another copy of the slot took its handoff, so this file is stale. To serve the slot here, stop this process, delete ${path}, ${path}-wal, ${path}-shm and ${handoffPath(path)}, and start it again: the slot is restored from its image`);
+
+      return;
+    }
+
+    const { key, epoch, head, lineage } = pointer;
+    await bounded(undefined, () => blobs.put(pointerKey(index), pointerBytes({ key, epoch, head, lineage, takenBack: slot.epoch }), { ifMatch: current.tag }));
   }
 
 }

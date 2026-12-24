@@ -71,6 +71,7 @@ export function findOutstandingCalls(state: ActionExecutionState, final: SpineEn
     outcomeUnknown: actionsOf(final!, state.outcomeUnknown),
     notRun: [],
     decisions: decisionsOf(claim, final!),
+    ...(state.rewoundAt === undefined ? {} : { rewoundAt: state.rewoundAt }),
   };
 }
 
@@ -84,8 +85,12 @@ function anchorOf(spine: Spine, actionId: string): SpineEntry {
   return final;
 }
 
-function interruptedResult(action: RecordedAction): Answer {
-  return outcomeUnknown(action.id, action.name, 'the process ended before this call returned a result');
+function rewoundCause(rewoundAt: number): string {
+  return `this session was restored from a copy that may be older than its last write (rewound at seq ${rewoundAt}), so the call may have run and its result been lost`;
+}
+
+function interruptedResult(action: RecordedAction, rewoundAt: number | undefined): Answer {
+  return outcomeUnknown(action.id, action.name, rewoundAt === undefined ? 'the process ended before this call returned a result' : rewoundCause(rewoundAt));
 }
 
 function branchStateOf(fold: FoldResult): RecoveredBranchState {
@@ -170,32 +175,35 @@ function branchSummary(fold: FoldResult, state: RecoveredBranchState): string {
 }
 
 // Nothing runs on the branch; the model decides whether its work stands.
-function interruptedBranchResult(action: RecordedAction, branchId: string, summary: string): Answer {
+function interruptedBranchResult(action: RecordedAction, branchId: string, summary: string, rewoundAt: number | undefined): Answer {
+  const cause = rewoundAt === undefined ? 'the process ended while its delegate was running' : rewoundCause(rewoundAt);
+  const before = rewoundAt === undefined ? 'Before the interruption' : 'As of that copy';
+
   return errorAnswer(
     action.id,
     CoreErrors.ACTION_OUTCOME_UNKNOWN.code,
-    `Action "${action.name}" was interrupted: the process ended while its delegate was running (branch \`${branchId}\`). Its outcome is unknown, and it was not run again. Before the interruption the delegate: ${summary}.`,
+    `Action "${action.name}" was interrupted: ${cause} (branch \`${branchId}\`). Its outcome is unknown, and it was not run again. ${before} the delegate: ${summary}.`,
     { branch: branchId },
   );
 }
 
-async function recoverUnknownCall(action: RecordedAction, registry: ExecutableRegistry, lookup: BranchLookup | undefined): Promise<RecoveredCall> {
+async function recoverUnknownCall(action: RecordedAction, registry: ExecutableRegistry, lookup: BranchLookup | undefined, rewoundAt: number | undefined): Promise<RecoveredCall> {
   const executable = registry.get(action.name);
 
   if (!lookup || !executable || !isHarnessExecutable(executable)) {
-    return { result: interruptedResult(action) };
+    return { result: interruptedResult(action, rewoundAt) };
   }
 
   const found = await lookup.records.branchOf({ anchorSeq: lookup.anchorSeq, actionId: action.id });
 
   if (!found) {
-    return { result: outcomeUnknown(action.id, action.name, 'the process ended before its delegate started') };
+    return { result: rewoundAt === undefined ? outcomeUnknown(action.id, action.name, 'the process ended before its delegate started') : interruptedResult(action, rewoundAt) };
   }
 
   const state = branchStateOf(found.fold);
 
   return {
-    result: interruptedBranchResult(action, found.branch.sessionId, branchSummary(found.fold, state)),
+    result: interruptedBranchResult(action, found.branch.sessionId, branchSummary(found.fold, state), rewoundAt),
     branch: { actionId: action.id, sessionId: found.branch.sessionId, state },
   };
 }
@@ -269,7 +277,7 @@ export async function* settleOutstandingCalls(
     yield event;
   }
 
-  const unknown = await Promise.all(outstanding.outcomeUnknown.map((action) => recoverUnknownCall(action, registry, lookup)));
+  const unknown = await Promise.all(outstanding.outcomeUnknown.map((action) => recoverUnknownCall(action, registry, lookup, outstanding.rewoundAt)));
   const synthesized = [...unknown.map((call) => call.result), ...outstanding.notRun.map(notRunResult), ...gated.map(gatedResult), ...decidedAnswers, ...accum.results];
 
   answerAll(spine, synthesized);

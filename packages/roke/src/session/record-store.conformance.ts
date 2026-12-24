@@ -402,6 +402,15 @@ export function recordStoreConformance(runner: ConformanceRunner, name: string, 
         assert.deepStrictEqual(seqsOf(await store.read(p('s1'))), [1, 2, 3]);
       });
 
+      it('a session this store has only appended to reads without `rewound`', async () => {
+        const store = await open();
+        const p = (label: string): string => placed(store, label);
+        await created(store, p('s1'));
+        assert.strictEqual((await store.read(p('s1')))?.rewound, undefined);
+        await appended(store, p('s1'), 1, 2);
+        assert.strictEqual((await store.read(p('s1')))?.rewound, undefined);
+      });
+
       it('a stale expectedHead is refused with SESSION_WRITE_CONFLICT and writes nothing', async () => {
         const store = await open();
         const p = (label: string): string => placed(store, label);

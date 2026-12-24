@@ -28,6 +28,8 @@ export type Operation =
   | { readonly kind: 'rival'; readonly over: 'slot' | 'session' }
   /** Hands the slot to a node with an empty directory. Undrained, the close interrupts what is running. */
   | { readonly kind: 'move'; readonly by: 'close' | 'release'; readonly drain: boolean }
+  /** Closes as a move does, then a new process opens the same disk. */
+  | { readonly kind: 'restart'; readonly drain: boolean }
   /** The disk goes with the process: the next node has only the last image. */
   | { readonly kind: 'lose node' };
 
@@ -69,6 +71,7 @@ const WEIGHTS: Readonly<Record<Operation['kind'], number>> = {
   'crash while imaging': 0.5,
   'rival': 1,
   'move': 0.7,
+  'restart': 0.7,
   'lose node': 0.7,
 };
 
@@ -124,6 +127,8 @@ export function scheduleOf(seed: number): Schedule {
         return { kind, over: chance(0.5) ? 'slot' : 'session' };
       case 'move':
         return { kind, by: chance(0.5) ? 'close' : 'release', drain: chance(0.7) };
+      case 'restart':
+        return { kind, drain: chance(0.7) };
       case 'evict':
       case 'image':
       case 'crash':

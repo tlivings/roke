@@ -87,8 +87,10 @@ export interface SeededExecution {
 export interface OutstandingCalls {
   /** Run once, through the path a live batch uses. */
   neverStarted: RecordedAction[];
-  /** Covered by a `action-intent`: answered as interrupted and never re-run. */
+  /** Covered by a `action-intent`, or open in a restored copy: answered as interrupted and never re-run. */
   outcomeUnknown: RecordedAction[];
+  /** Set when the session was restored from a copy that may be older than its last write: the seq of its `rewound` record. */
+  rewoundAt?: number;
   /** Never started, and the request that made them has settled or been halted: answered as not run. */
   notRun: RecordedAction[];
   /** What the claim of the pause that held these calls decided for them; a call with none is undecided. */

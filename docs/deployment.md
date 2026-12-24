@@ -113,7 +113,7 @@ mechanism for multiple workers. Without it, losing the node's disk loses the ses
 | failure | what happens | what you do |
 |---|---|---|
 | process crash | the next process folds the WAL-committed records | restart it on the same disk; `host.recover()` runs what was admitted |
-| disk or node loss | restore the latest slot image on first touch; the recovery point trails the log by up to `imageEveryMs` | attach a replacement, point `Blobs` at the images |
+| disk or node loss | restore the latest slot image on first touch; the recovery point trails the log by up to `imageEveryMs`, and work open in the image is reported outcome unknown, not re-run | attach a replacement, point `Blobs` at the images |
 | object storage down | execution continues; node-loss durability is degraded | alert on `failed` image results |
 
 Reference: `examples/simple-server` (a chat server over `roke/host`) and `examples/one-log-host`
@@ -281,7 +281,11 @@ request that kills its process every time stops after that many restarts.
 For `sqliteStore`, a node replacement restores the latest published image, so its recovery point
 trails the local log by up to `imageEveryMs` (default one minute; lower it for a tighter recovery
 point, `Infinity` to run images only at `close` and on request, or run Litestream beside the host
-as `examples/scale-out` shows). Imaging stays off the turn path. Monitor it with the store's
+as `examples/scale-out` shows). That image may be older than the slot's last write, so nothing open
+in it is run: a pending request settles `REQUEST_OUTCOME_UNKNOWN`, an open call is answered
+`ACTION_OUTCOME_UNKNOWN` and a pause is void. [Restoring a slot](storage.md#restoring-a-slot) has
+the rules and what a caller does about each. Only the image of a slot closed by `host.release` or
+`host.close` replays. Imaging stays off the turn path. Monitor it with the store's
 `observe`: its `image failed`, `fenced` and `imaged` slot events arrive whether or not any session
 is subscribed, the host's background ticks included. A listener that throws is dropped, and the
 store reports `observer dropped` to the rest. The host republishes them to a session's
@@ -291,7 +295,9 @@ unavailable, but node-loss durability is degraded until imaging succeeds. A `fen
 turns on this worker now fail with `SESSION_FENCED` (`details.scope: 'slot'`), so stop routing the slot here before this
 process restarts. The fence is held by the open handle and by the image pointer: a restarted old
 owner, reopening its stale file, is fenced because the new owner's restore minted a new lineage
-and the host images a restored slot at once, before the old owner can restart. Open each slot
+and the host images a restored slot at once, before the old owner can restart. When the new owner
+took the old one's handoff, the old file is fenced as it opens, and the error lists the files to
+delete before the slot can be served there again. Open each slot
 under its lease's epoch (`sqliteStore`'s `slotEpoch`) as well: the lease epoch keeps image keys
 unique across lease holders and orders `claimedBy`, and the epoch floor decides between handles on
 one disk; a restarted ex-owner can tie on the epoch and is refused by the lineage check before it
@@ -304,13 +310,14 @@ Slot movement is a drain-and-handoff operation:
 1. Remove the old owner from routing.
 2. Call `host.release(slot)` on the old owner. From the call on it refuses the slot's sessions
    with `SESSION_FENCED`, drains its turns for `closeTimeoutMs`, interrupts the rest, publishes
-   the final image and closes the slot's handle; the host's other slots keep serving. Check its
-   `image` and `errors` before trusting the recovery point: with `errors` non-empty, a turn still
-   running past the bound may reopen the slot's handle locally, which the fence keeps off the new
-   owner's image. To detach an exclusive volume instead, release first and detach after.
+   the final image as a handoff and closes the slot's handle; the host's other slots keep serving.
+   Check its `image` and `errors` before trusting the recovery point: only an `image` with
+   `handoff: true` is replayed by the new owner, and with `errors` non-empty a turn still running
+   past the bound may reopen the slot's handle here, which takes the handoff back if the new owner
+   has not taken it yet and is fenced if it has. To detach an exclusive volume instead, release first and detach after.
 3. Transfer the lease, with an epoch above the old owner's `claimed` epoch for the slot.
 4. Open the slot on the new worker under that epoch; its first touch restores it and the host
-   images it.
+   images it. Its `slot restored` event says `handoff: true` when it will replay what the slot owed.
 5. Add the new owner to routing.
 
 Do not perform live migration with two writers.
@@ -326,7 +333,9 @@ For each worker:
 4. Call `host.close()`. It refuses new sends, waits for an image tick in flight, and closes the
    harness: the harness drains its turns for `closeTimeoutMs` (default 30 seconds), then
    interrupts them and waits one more bound, closes its extensions after the last turn, and then
-   the store, whose `sqliteStore.close()` checkpoints WAL files and makes a final image attempt.
+   the store, whose `sqliteStore.close()` checkpoints WAL files and hands each slot off with a final
+   image. A process that then restarts on the same disk takes the handoffs back, so its first touch
+   of each slot needs the blob store reachable.
    `host.close()` resolves with the harness's close report: `store` holds those `SlotImageResult`s,
    and is absent when the store's close threw, which is then in `errors` beside the extensions'
    close failures and the unwind overrun. Check `errors` before trusting the recovery point. Queued

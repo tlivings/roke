@@ -38,6 +38,8 @@ export type RequestNoticeDetails = {
   };
   'request cancelled': { readonly requestId: string; readonly reason: string };
   'request abandoned': { readonly requestId: string; readonly attempts: number };
+  /** The request was open when the session was restored from an image older than its last write (`rewoundAt` is that record's seq), so it was settled `REQUEST_OUTCOME_UNKNOWN` and not run. */
+  'request outcome unknown': { readonly requestId: string; readonly rewoundAt: number };
   /** The cut: every request admitted below `seq` is covered. */
   'request halted': { readonly action: 'cancel'; readonly seq: number; readonly reason: string };
   'request write failed': { readonly requestId?: string; readonly op: 'settled' | 'attempt' | 'halt'; readonly code: string; readonly error: string };
@@ -49,8 +51,8 @@ export type RequestNoticeDetails = {
 
 /**
  * What a session's channel says about its requests, narrowed on `message`: the host's (producer
- * kind `host`) for admission, start, a settlement it wrote, a cancel, an abandonment, a halt and a
- * failed write; the turn's own (producer kind `turn`) for a steer it took and each settlement its
+ * kind `host`) for admission, start, a settlement it wrote, a cancel, an abandonment, an outcome a
+ * restore left unknown, a halt and a failed write; the turn's own (producer kind `turn`) for a steer it took and each settlement its
  * commit wrote. A delta over the log, which stays the source: `seedRequestView` and
  * `foldRequestView` in `roke/host` fold these; reach for this to handle one notice yourself.
  *
@@ -69,6 +71,7 @@ const OWNERS: { readonly [M in keyof RequestNoticeDetails]: NoticeOwner } = {
   'request settled': 'both',
   'request cancelled': 'host',
   'request abandoned': 'host',
+  'request outcome unknown': 'host',
   'request halted': 'host',
   'request write failed': 'host',
   'steer taken': 'turn',

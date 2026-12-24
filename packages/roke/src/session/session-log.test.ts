@@ -16,6 +16,9 @@ import { SLOT_PAGE_SIZE, SLOT_SCHEMA_VERSION, sqliteStore } from './sqlite-store
 import { currentHead, currentLineage } from './change-feed.fixtures.js';
 import type { SlotEvent, SqliteStore } from './sqlite-store.js';
 import { memoryStore } from './memory-store.js';
+import { countingStore } from './counting-store.fixtures.js';
+import type { CountingStore } from './counting-store.fixtures.js';
+import { rewindable } from './rewindable-store.fixtures.js';
 import type { AppendedRecords, OpenOptions, OpenSession, RequestAdmission, SavedSession, SessionWriter } from './session-log.js';
 import { bodiesOf, drain, messagesIn, saveWith, scriptedModel } from '../loop/test-helpers.fixtures.js';
 import { openHarness } from '../harness/index.js';
@@ -706,7 +709,7 @@ describe('SessionLog', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  test('a slot file at another schema version, newer or written before the reset to 1, is refused with an error naming both versions and telling the operator to delete the file, and the file is unchanged', async () => {
+  test('a slot file at another schema version, newer or written before the reset to 1, is refused with an error naming both versions and telling the operator to keep the file, and the file is unchanged', async () => {
     for (const version of [SLOT_SCHEMA_VERSION + 1, 12]) {
       const dir = mkdtempSync(join(tmpdir(), 'session-log-'));
       const path = join(dir, 'slot-0000.db');
@@ -722,7 +725,7 @@ describe('SessionLog', () => {
       const refused = log.get(session.sessionId);
 
       await expect(refused).rejects.toMatchObject({ code: 'SLOT_SCHEMA_MISMATCH', details: { path, found: version, expected: SLOT_SCHEMA_VERSION } });
-      await expect(refused).rejects.toThrow('Delete the file');
+      await expect(refused).rejects.toThrow('keep the file and its images');
       expect(fileShape(path)).toEqual(before);
       rmSync(dir, { recursive: true, force: true });
     }
@@ -798,7 +801,7 @@ describe('SessionLog', () => {
     const refused = new SessionLog(sqliteStore({ dir, slots: 1 })).openNew('agent', 'u1');
 
     await expect(refused).rejects.toMatchObject({ code: 'SLOT_SCHEMA_MISMATCH', details: { path, foundPageSize: 4096, expectedPageSize: SLOT_PAGE_SIZE } });
-    await expect(refused).rejects.toThrow('Delete the file');
+    await expect(refused).rejects.toThrow('keep the file and its images');
     expect(fileShape(path)).toEqual(before);
     rmSync(dir, { recursive: true, force: true });
   });
@@ -2382,5 +2385,99 @@ describe('session-log eviction and timestamps', () => {
     await admitting;
 
     expect(log.residentCursors).toBe(1);
+  });
+});
+
+describe('a session its store reads back as rewound', () => {
+  const PAUSE = { reason: 'immediate', timestamp: 1, calls: [{ actionId: 't1', actionName: 'lookup', actionInput: { topic: 'x' } }], terminationMessage: 'approve?' } as const;
+
+  interface Restored {
+    readonly log: SessionLog<CountingStore>;
+    readonly store: CountingStore;
+    readonly sessionId: string;
+    readonly head: number;
+  }
+
+  function admission(requestId: string): RequestAdmission {
+    return { requestId, input: { kind: 'input', input: requestId } };
+  }
+
+  function resultOf(sessionId: string): TurnResult {
+    return refusedResult(sessionId, toRuntimeError(CoreErrors.CANCELLED.create('stopped')));
+  }
+
+  /** A session that owes `owed`, paused when asked, read through a new log over a store that marks it. */
+  async function restored(options: { paused?: boolean } = {}): Promise<Restored> {
+    const store = countingStore();
+    const marking = rewindable(store);
+    const seed = new SessionLog(marking.store);
+    const { session } = await seed.create('agent', 'u1');
+    session.pauseMetadata = options.paused ? PAUSE : undefined;
+    await saveWith(seed, session, options.paused ? [userText('look it up'), toolCall('t1')] : [userText('hi'), assistantText('hello')]);
+    await seed.admit(session.sessionId, admission('owed'));
+    const { head } = (await store.meta(session.sessionId))!;
+    marking.rewind(session.sessionId);
+    store.requests.length = 0;
+
+    return { log: new SessionLog(marking.store), store, sessionId: session.sessionId, head };
+  }
+
+  test('reading it shows the flagged state, writes nothing, and leaves its cursor evictable', async () => {
+    const { log, store, sessionId, head } = await restored({ paused: true });
+
+    expect((await log.requests(sessionId)).pending).toMatchObject([{ requestId: 'owed', rewoundAt: head + 1 }]);
+    expect(await log.inspect(sessionId)).toMatchObject({ rewoundAt: head + 1, actionExecution: { kind: 'outstanding', neverStarted: [], outcomeUnknown: ['t1'] } });
+    expect((await log.get(sessionId))!.pauseMetadata).toBeUndefined();
+    expect(store.requests).toEqual([]);
+
+    log.evictAll();
+
+    expect(log.residentCursors).toBe(0);
+  });
+
+  const FIRST_WRITES: [string, (log: SessionLog<CountingStore>, sessionId: string) => Promise<unknown>][] = [
+    ['an admission', (log, sessionId) => log.admit(sessionId, admission('new'))],
+    ['an attempt', (log, sessionId) => log.attempt(sessionId, 'owed')],
+    ['a settlement', (log, sessionId) => log.settle(sessionId, { requestId: 'owed', attempt: 1, result: resultOf(sessionId) })],
+    ['a halt', (log, sessionId) => log.halt(sessionId, { action: 'cancel' })],
+    ['a turn\'s flush', async (log, sessionId) => saveWith(log, (await log.get(sessionId))!, [userText('again')])],
+  ];
+
+  test.each(FIRST_WRITES)('%s carries the record as its first row, and the next append does not', async (_name, write) => {
+    const { log, store, sessionId, head } = await restored();
+    await write(log, sessionId);
+    await log.admit(sessionId, admission('later'));
+
+    const [first, ...rest] = store.requests;
+
+    expect(first).toMatchObject({ expectedHead: head });
+    expect(first!.rows.map(({ seq, kind }) => [seq, kind]).slice(0, 2)).toEqual([[head + 1, 'rewound'], [head + 2, expect.not.stringMatching('rewound')]]);
+    expect(rest.flatMap(({ rows }) => rows.map(({ kind }) => kind))).not.toContain('rewound');
+    expect(await new SessionLog(store).inspect(sessionId)).toEqual(await log.inspect(sessionId));
+  });
+
+  test('a resume finds no pause to claim, and writes nothing', async () => {
+    const { log, store, sessionId } = await restored({ paused: true });
+
+    expect(await log.claimResume(sessionId, { requestId: 'req-r' })).toBe(false);
+    expect(store.requests).toEqual([]);
+  });
+
+  test('a request admitted in the append that carries the record is not flagged by it', async () => {
+    const { log, store, sessionId, head } = await restored();
+    await log.admit(sessionId, admission('new'));
+
+    expect((await new SessionLog(store).requests(sessionId)).pending.map(({ requestId, rewoundAt }) => [requestId, rewoundAt])).toEqual([['owed', head + 1], ['new', undefined]]);
+  });
+
+  test('a first append that fails leaves the next one to carry the record', async () => {
+    const { log, store, sessionId, head } = await restored();
+    const failing = spyOn(store, 'append').mockRejectedValueOnce(new Error('disk full'));
+
+    await expect(log.admit(sessionId, admission('new'))).rejects.toThrow('disk full');
+    failing.mockRestore();
+    await log.admit(sessionId, admission('new'));
+
+    expect(store.requests.map(({ rows }) => rows.map(({ seq, kind }) => [seq, kind]))).toEqual([[[head + 1, 'rewound'], [head + 2, 'request']]]);
   });
 });

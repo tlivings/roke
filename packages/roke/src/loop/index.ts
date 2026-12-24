@@ -30,5 +30,6 @@ export { BRANCH_SUMMARY_TEXT_CHARS, BRANCH_SUMMARY_ACTIONS } from './recovery.js
 export { isAfterTurnStart } from './after-turn.js';
 export { acceptedInput, compact, streamTurn, extractLoopResult, createResultFold, suspendedOf, refusedTurn, ORCH_REF } from './pipeline.js';
 export type { PipelineConfig, InvocationContext, SessionEntry, ResumeOptions, ResultFold, StreamingTurn } from './pipeline.js';
+export { requestOutcomeUnknown } from './session-hydration.js';
 export { createTurnAnswer } from './turn-answer.js';
 export type { AnswerDelta, TurnAnswer } from './turn-answer.js';

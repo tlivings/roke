@@ -545,7 +545,7 @@ describe('HarnessClosed.store', () => {
     await drain(imaging.turn({ input: 'go' }));
     const plain = await openHarness({ store: memoryStore(), model: calling('x') });
 
-    expect((await imaging.close()).store).toEqual([{ kind: 'imaged', slot: 0, key: expect.any(String) }]);
+    expect((await imaging.close()).store).toEqual([{ kind: 'imaged', slot: 0, key: expect.any(String), handoff: true }]);
     expect((await plain.close()).store).toBeUndefined();
   });
 

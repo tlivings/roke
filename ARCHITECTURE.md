@@ -428,7 +428,8 @@ Each slot file has:
   kind, and `text_rows`, the map from an entry to its index rows that a compaction retires them by.
 - `changes`: the change feed, one row per committed write operation keyed by the head it produced.
 - `meta`: integer facts about the slot by key: `epoch`, `head`, `slots`, `lineage`,
-  `tombstones_purged_through`, and the restore pointers (`restored_from`, `restored_at`). The
+  `tombstones_purged_through`, the restore pointers (`restored_from`, `restored_at`), and
+  `rewound:<session id>` for each session not appended to since a restore that took no handoff. The
   schema version is the file's `PRAGMA user_version`.
 
 Rows for different sessions share tables but are keyed by session id. Reading one conversation
@@ -542,6 +543,14 @@ session another model wrote is refused at open with `MODEL_MISMATCH`, before any
 attempt count, and the settled ids, each with its stored `TurnResult` while the log retains its
 settlement. An admission names the session it was addressed to, and the fold ignores one
 addressed elsewhere, so a fork's copies owe nothing.
+
+A `rewound` record says this copy of the session may be behind what was committed before it: the
+store restored it from an image older than its last write. It has three effects on what is below it:
+every pending request is flagged (`rewoundAt`), a pause is void, and every open call is outcome
+unknown whether or not an intent covers it. The store reports the mark on a read
+(`SessionRead.rewound`) until the session's first append; the log folds such a read as if the record
+were at `head + 1` and writes it as that append's first row, so the state is the same before it is
+written and after.
 
 The loop installs the reducer's next `sessionState` only after staging it with the answer.
 If reduction or checkpoint validation fails, the loop stages the known answer alone and fails
@@ -790,6 +799,8 @@ The fold classifies unanswered actions:
   claim outranks it.
 - A call with an intent but no result has an unknown outcome and is not silently repeated.
 - An idempotent call may opt into safe re-execution.
+- In a session restored from an image that may be older than its last write, every open call has an
+  unknown outcome: `docs/storage.md`, "Restoring a slot".
 - A call the claim of a resume decided runs, or is answered, as decided: `allow` and `edit` run it
   once with the decided input (under an intent when it is not idempotent), `deny` and `respond`
   answer it without running a body, and the gate is not asked again, because the approvers
@@ -850,7 +861,7 @@ A request to a session is durable once admitted, and its turn is the only thing 
   `replayMetadata` provider, which receives the persisted `delegation` and the session's owner;
   `metadata` itself is never written. The attempt's `request started` carries `replay: { metadata:
   'provider' | 'none', ephemeral }`. Past `maxAttempts` the request settles `REQUEST_ABANDONED`
-  without running.
+  without running, and one flagged by a `rewound` record settles `REQUEST_OUTCOME_UNKNOWN`.
 - **Steer.** The inbox is the one mailbox. The running turn reads it through its open session's
   cursor (`OpenSession.steering`, the `SteeringSource` the pipeline hands the loop), so an
   admission is visible to it without a store call and the host marks nothing taken. At the top of
@@ -1128,7 +1139,7 @@ For example:
 
 ```text
 slots/17/4-137.db
-slots/17/current → { "key": "slots/17/4-137.db", "epoch": 4, "head": 137 }
+slots/17/current → { "key": "slots/17/4-137.db", "epoch": 4, "head": 137, "lineage": 81985529216486 }
 ```
 
 `VACUUM INTO` creates a consistent standalone image containing committed WAL state. The immutable
@@ -1145,11 +1156,30 @@ pointer must carry the copy's own lineage, or be exactly the one it was restored
 restores of one image the second to image is fenced, and so is a restored copy whose source has
 imaged again.
 
+An image alone cannot say whether the slot was written after it. The pointer's `handoff: true` does,
+and three rules make it true:
+
+1. Only a handle that is closing publishes it, after it has left the store's open handles, and only
+   if the file's epoch and head are still the image's.
+2. Before it is published, a sidecar, `slot-NNNN.db.handoff`, is fsynced beside the file. The next
+   open of the file claims its epoch, finds the sidecar, and swaps the mark off the pointer before it
+   serves anyone. A process that opens the file during the close therefore either is seen by the
+   closing handle, which publishes no handoff, or sees the sidecar. The swap always replaces the
+   pointer (`takenBack` makes its bytes new), so a publish that timed out cannot land after it.
+3. A restore swaps the pointer onto its own lineage, without the mark, before its file exists. That
+   swap and the source's race on one tag, so one wins: a restore that loses is as any other, and a
+   source that loses is fenced.
+
+A restore that takes a handoff replays what the slot owed. Any other marks each session it holds
+`rewound:<session id>` in `meta`, and the session's first append removes the mark in the commit that
+writes the `rewound` record. `docs/storage.md`, "Restoring a slot", has what each caller sees.
+
 `DirectoryBlobs` provides conditional writes within one process only. Multi-worker deployments
 need a blob implementation with atomic conditional writes.
 
 Object storage is not on the turn path. When a local slot file is missing, the first asynchronous
-access reads its pointer, fetches the image, installs SQLite, and increments the epoch. A
+access reads its pointer, takes its handoff if it has one, fetches the image, installs SQLite, and
+increments the epoch. The first access to a slot this disk closed reads the pointer and writes it. A
 restored image at another schema version is refused like a local file. Concurrent first touches
 share one restore attempt. Every later turn reads the local file.
 
@@ -1191,14 +1221,14 @@ Moving a slot is a drain-and-handoff:
 ```text
 stop routing
   → drain old owner
-  → publish image or detach volume
+  → publish the image as a handoff, or detach volume
   → transfer ownership
   → restore or attach on new owner
   → resume routing
 ```
 
 If a process dies but its disk survives, SQLite WAL restores its flushed state. If a node or disk
-is lost, a replacement restores the latest published image. The old owner's lease must expire or
+is lost, a replacement restores the latest published image and runs nothing it shows as open. The old owner's lease must expire or
 be revoked before the replacement accepts traffic.
 
 Many hosts over one store. A store that does not partition (a shared Postgres, say) is served by a

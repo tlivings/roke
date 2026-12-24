@@ -19,7 +19,7 @@ import type { RokeError, TurnResult, CommitPosition, JsonValue, RuntimeError, Se
 import { CoreErrors, eventsFor, isRokeError, parseSessionRecord, toRuntimeError } from '../core/index.js';
 import { refusedResult, timeout } from '../runtime/index.js';
 import type { PendingRequest, SettledRequest } from '../runtime/index.js';
-import { assertOnConfigs, DEFAULT_HOOK_TIMEOUT_MS } from '../loop/index.js';
+import { assertOnConfigs, DEFAULT_HOOK_TIMEOUT_MS, requestOutcomeUnknown } from '../loop/index.js';
 import type { Harness, HarnessClosed } from '../harness/index.js';
 import type { RecordStore } from '../core/index.js';
 import type { AdmitResult, BlobsBound, SlotEvent, SlotImageResult } from '../session/index.js';
@@ -1059,6 +1059,17 @@ export function createHost<S extends HostStore>(options: CreateHostOptions<S>): 
     return endUnrun(sessionId, actor, job, error, 'abandoned', result);
   }
 
+  // Open in an image older than the session's last write: it may have run where nobody here can see. The
+  // settlement is the session's first write since, so it carries the `rewound` record with it.
+  async function outcomeUnknown(sessionId: string, actor: Actor, job: Extract<Job, { kind: 'replay' }>, rewoundAt: number): Promise<TurnResult> {
+    const { requestId, attempts } = job.pending;
+    const { error, result } = answerFor(sessionId, requestOutcomeUnknown(sessionId, requestId, rewoundAt));
+    await settleOwed(sessionId, requestId, attempts, result);
+    notify(sessionId, { message: 'request outcome unknown', details: { requestId, rewoundAt } });
+
+    return endUnrun(sessionId, actor, job, error, 'rewound', result);
+  }
+
   // The attempt is recorded before it may run, so a crash mid-run counts toward `maxAttempts`.
   async function openReplay(sessionId: string, job: Extract<Job, { kind: 'replay' }>, abort: AbortSignal): Promise<Opened> {
     const { requestId, input, ephemeral } = job.pending;
@@ -1214,6 +1225,15 @@ export function createHost<S extends HostStore>(options: CreateHostOptions<S>): 
     }
 
     const early = haltOf(sessionId, actor, job);
+
+    if (early && early !== 'stopped') {
+      return halt(sessionId, actor, job, early);
+    }
+
+    // Before a stop's answer: `cancelled` would say it did not run.
+    if (job.kind === 'replay' && job.pending.rewoundAt !== undefined) {
+      return outcomeUnknown(sessionId, actor, job, job.pending.rewoundAt);
+    }
 
     if (early) {
       return halt(sessionId, actor, job, early);

@@ -283,6 +283,7 @@ const result = await turn.result;       // derived from the same events
 | project the log: memory, a search index, analytics | `store.changes(slot, { after })`; `on.afterTurn` to trigger a read | "Projections"; "Observing a finished turn"; `examples/one-log-host/src/memory.ts` |
 | store the log somewhere else | implement `RecordStore` (`roke/core`); `Blobs` for images | "Writing a store"; "Durability"; `docs/storage.md`; `examples/scale-out/src/postgres-store.ts`; `examples/recipes/src/04-store` (over `Map`s) |
 | trade recovery point against round trips | `openHarness({ commit })` | "Durability" |
+| move a slot to another node, or replace a lost one | `host.release`, `Blobs`; `REQUEST_OUTCOME_UNKNOWN` for work a lost node may have run | "SQLite and slot images" |
 | reconcile an action's effect after a crash | `idempotent: true` on `createExecutable`, with a body that looks its effect up by `(ctx.sessionId, ctx.actionId)` before acting | "Durability"; `docs/storage.md`; `examples/tool-reconciliation` |
 | check your work | `modelConformance` (`roke/loop/conformance`), `recordStoreConformance` (`roke/session/conformance`), `hostConformance` (`roke/host/conformance`); each takes your runner's `describe` and `it` | "What a model is"; "Writing a store"; `examples/integrations/models/src/conformance.test.ts`; `examples/scale-out/src/postgres-store.test.ts` |
 
@@ -853,9 +854,13 @@ new host runs them at `await host.recover()` or on the session's next `send`. Be
 the host records `op: 'attempt'`. After `maxAttempts` (default 3) the request fails with
 `REQUEST_ABANDONED`.
 
+A request that was pending in a slot restored from a periodic image fails with
+`REQUEST_OUTCOME_UNKNOWN` and does not run: it may already have run on the lost node. Check the
+effects of its actions, then send it again under a new `requestId`. See "SQLite and slot images".
+
 Use `host.release(slot)` to transfer a slot while continuing to serve others. The host immediately
 rejects requests for that slot with `SESSION_FENCED`, drains active turns under the same limits,
-then images and closes the slot. The new owner picks up pending requests.
+then closes the slot and hands it off with a final image. The new owner picks up pending requests.
 
 #### Forking a running session
 
@@ -903,6 +908,7 @@ notice.
 | `request settled while it ran`, `request cancelled before it ran`, `request answered earlier` | turn | `requestId, …` | a turn whose request a halt settled while it ran, one a halt covered before it ran, one an earlier attempt answered |
 | `request halted` | host | `action, seq, reason` | a stop's cut: every request admitted below `seq` is covered |
 | `request cancelled`, `request abandoned` | host | `requestId, reason` / `requestId, attempts` | `request cancelled`: once the host has settled it or found it already settled, never after `request write failed`, which leaves the request owed; `request abandoned`: once the host has settled it, found it settled, or reported the write failure |
+| `request outcome unknown` | host | `requestId, rewoundAt` | a request pending in a slot restored from an image that may be older than its last write: once the host has settled it `REQUEST_OUTCOME_UNKNOWN`, or reported the write failure. It is not run |
 | `request write failed` | host | `requestId?, op, code, error` | an attempt, settlement or halt that could not be written: the request stays owed |
 
 For a new request, `request admitted` precedes `request started`, which immediately precedes the
@@ -1447,6 +1453,20 @@ storage provider.
 `sqliteStore().imageSlot` copies a whole slot to `slots/<n>/<epoch>-<head>.db` and updates
 `slots/<n>/current` with compare-and-swap. On the first send to a missing slot, the host restores
 it from its image. Losing a node can cost you everything written since the last image.
+
+A slot closed by `host.release`, `host.close` or `harness.close` is handed off: the one node that
+restores that image replays the requests it still owes. After a restore from any other image, nothing
+the image shows as open runs, since it may have run on the lost node:
+
+- a pending request settles `REQUEST_OUTCOME_UNKNOWN`: check its effects, then send it again under a
+  new `requestId`;
+- an open call is answered `ACTION_OUTCOME_UNKNOWN`, idempotent or not, and the model decides;
+- a pause is void: a resume fails `SESSION_NOT_PAUSED` with `details.rewoundAt`, so send a new
+  message.
+
+The store's `restored` event says which it was (`handoff`). Reopening a slot you closed takes the
+handoff back, so the first touch after a clean restart needs `blobs` reachable. `docs/storage.md`,
+"Restoring a slot", has the full rules and what they don't cover.
 
 The host images changed open slots every `imageEveryMs` (one minute by default), at `close` and on
 demand through `imageSlot` or `imageAll`. The store's `observe` reports `imaged`, `fenced` or

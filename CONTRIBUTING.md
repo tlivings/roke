@@ -104,15 +104,14 @@ Beyond each module's unit suite:
   (`packages/roke/src/session/crash-recovery.test.ts`). The example's projection resumes from such
   a cursor (`examples/one-log-host/src/memory.crash.test.ts`, run by `bun run test:examples`).
 - Seeded schedules drive a real host over slot files through sends, duplicates, steers, stops,
-  resumes, evictions, images, crashes, a second host, clean moves and lost nodes
+  resumes, evictions, images, crashes, restarts, a second host, clean moves and lost nodes
   (`packages/roke/src/host/simulation.test.ts`). After each, a non-idempotent effect ran at most once
-  per call and per request, every admitted request settled exactly once, no turn threw, and what the
+  per call and per request, every admitted request settled exactly once (as
+  `REQUEST_OUTCOME_UNKNOWN` when a lost node's last image showed it pending), no turn threw, and what the
   host holds equals a refold of the log. A failure prints the seed, the schedule, the broken
   invariant with its expected and actual values, and the command that reruns it:
   `SIMULATION_SEED=<n> bun test ./packages/roke/src/host/simulation.test.ts --conditions=localdev`.
-  `SIMULATION_SEEDS=1000` runs more seeds than the default. `UNCLEAN_RESTORE` in
-  `simulation.fixtures.ts` says whether the per-request check also covers requests pending in a lost
-  node's last image.
+  `SIMULATION_SEEDS=1000` runs more seeds than the default.
 - A store built elsewhere proves itself with `recordStoreConformance`, and served by the host with
   `hostConformance` (`packages/roke/src/host/host.conformance.ts`, run over `memoryStore`,
   `sqliteStore` and a leasing store); a model proves itself with `modelConformance`. The built

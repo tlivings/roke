@@ -7,6 +7,7 @@ import { validateMessageStructure, messageOf, messagesOf } from '../chat/index.j
 import { createExecutable } from '../runtime/index.js';
 import { SessionLog, sqliteStore, memoryStore } from '../session/index.js';
 import type { CommitPolicy, SqliteStore } from '../session/index.js';
+import { rewindable } from '../session/rewindable-store.fixtures.js';
 import { Database } from '../session/sqlite.js';
 import { openHarness } from '../harness/index.js';
 import { BRANCH_SUMMARY_TEXT_CHARS, BRANCH_SUMMARY_ACTIONS, RECOVERY_MESSAGE } from './recovery.js';
@@ -1156,5 +1157,96 @@ describe('a call the resume decided', () => {
 
     expect(inputs).toEqual([]);
     expect(textOf(toolResultsIn(seen[0]!)[0]!)).toContain('requires confirmation');
+  });
+});
+
+describe('recovery in a session restored from a copy older than its last write', () => {
+  const UNSAFE: ToolCall = { name: 'probe', toolUseId: 'tu-1', input: {} };
+  const LOOKUP: ToolCall = { name: 'lookup', toolUseId: 'tu-2', input: {} };
+
+  function tools(ran: string[], gated = false): Executable[] {
+    const lookup = createExecutable({ name: 'lookup', kind: 'action', description: 'Reads.', schema: z.object({}), idempotent: true, execute: () => {
+      ran.push('lookup');
+
+      return 'found';
+    } });
+
+    return [probeTool(ran, { gated }), lookup];
+  }
+
+  /** Writes a session with `write`, then reads it as a restore leaves it. */
+  async function restored(write: (log: SessionLog<SqliteStore>, sessionId: string) => Promise<unknown>): Promise<{ log: SessionLog<SqliteStore>; sessionId: string; rewoundAt: number }> {
+    const { store, rewind } = rewindable(sqliteStore({ dir: ':memory:' }));
+    const seed = new SessionLog(store);
+    const { session: { sessionId } } = await seed.create('agent', 'u1');
+    await write(seed, sessionId);
+    rewind(sessionId);
+
+    return { log: new SessionLog(store), sessionId, rewoundAt: (await store.meta(sessionId))!.head + 1 };
+  }
+
+  async function paused(log: SessionLog<SqliteStore>, sessionId: string): Promise<void> {
+    const harness = await openHarness({ store: log.store, model: scriptedModel([[UNSAFE]]), executables: tools([], true) });
+
+    expect((await drain(harness.turn({ input: 'go', sessionId, ownerId: 'u1', requestId: 'req-1' }))).outcome).toBe('suspended');
+    log.evict(sessionId);
+  }
+
+  test('no call left open runs, idempotent or not; each is answered with the cause, and a new request runs', async () => {
+    const { log, sessionId, rewoundAt } = await restored((seed, id) => writeInterruptedTurn(seed, id, { calls: [UNSAFE, LOOKUP], requestId: 'req-1' }));
+    const ran: string[] = [];
+    const seen: Message[][] = [];
+    const result = await drain((await harnessFor(log, tools(ran), seen)).turn({ input: 'next', sessionId, ownerId: 'u1', requestId: 'req-2' }));
+
+    expect(result.outcome).toBe('success');
+    expect(ran).toEqual([]);
+
+    for (const answer of toolResultsIn(seen[0]!)) {
+      expect(answer.status).toBe('error');
+      expect(textOf(answer)).toContain(`this session was restored from a copy that may be older than its last write (rewound at seq ${rewoundAt}), so the call may have run and its result been lost. Its outcome is unknown, and it was not run again`);
+    }
+
+    expect((await log.inspect(sessionId))!.entries.filter(({ kind }) => kind === 'answer').map(codeOf)).toEqual(['ACTION_OUTCOME_UNKNOWN', 'ACTION_OUTCOME_UNKNOWN']);
+  });
+
+  test('a redelivery of the request the copy shows open is refused, and runs nothing', async () => {
+    const { log, sessionId, rewoundAt } = await restored((seed, id) => writeInterruptedTurn(seed, id, { calls: [UNSAFE], requestId: 'req-1' }));
+    const ran: string[] = [];
+    const seen: Message[][] = [];
+    const result = await drain((await harnessFor(log, tools(ran), seen)).turn({ input: 'go', sessionId, ownerId: 'u1', requestId: 'req-1' }));
+
+    expect(result.error).toMatchObject({ code: 'REQUEST_OUTCOME_UNKNOWN', details: { requestId: 'req-1', sessionId, rewoundAt } });
+    expect(result.error!.message).toContain('Check the effects of its actions, then send it again under a new requestId.');
+    expect([ran, seen]).toEqual([[], []]);
+  });
+
+  test('a turn for a request the copy shows admitted and not begun is refused too', async () => {
+    const { log, sessionId } = await restored((seed, id) => seed.admit(id, { requestId: 'req-1', input: { kind: 'input', input: 'go' } }));
+    const seen: Message[][] = [];
+    const result = await drain((await harnessFor(log, [], seen)).turn({ input: 'go', sessionId, ownerId: 'u1', requestId: 'req-1' }));
+
+    expect(result.error?.code).toBe('REQUEST_OUTCOME_UNKNOWN');
+    expect(seen).toEqual([]);
+  });
+
+  test('a resume of a pause the copy holds is refused, saying the pause was voided', async () => {
+    const { log, sessionId, rewoundAt } = await restored(paused);
+    const ran: string[] = [];
+    const result = await drain((await harnessFor(log, tools(ran, true), [])).resume(sessionId, 'yes', { requestId: 'req-r' }));
+
+    expect(result.error).toMatchObject({ code: 'SESSION_NOT_PAUSED', details: { sessionId, rewoundAt } });
+    expect(ran).toEqual([]);
+  });
+
+  test('a redelivery of a resume the copy shows claimed does not continue it', async () => {
+    const { log, sessionId, rewoundAt } = await restored(async (seed, id) => {
+      await paused(seed, id);
+      expect(await seed.claimResume(id, { requestId: 'req-r' })).toBe(true);
+    });
+    const ran: string[] = [];
+    const result = await drain((await harnessFor(log, tools(ran, true), [])).resume(sessionId, 'yes', { requestId: 'req-r' }));
+
+    expect(result.error).toMatchObject({ code: 'REQUEST_OUTCOME_UNKNOWN', details: { requestId: 'req-r', rewoundAt } });
+    expect(ran).toEqual([]);
   });
 });

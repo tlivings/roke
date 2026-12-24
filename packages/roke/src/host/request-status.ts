@@ -148,6 +148,10 @@ const RULES: { readonly [M in keyof RequestNoticeDetails]: Rule<M> } = {
   'request abandoned'() {
     return KEPT;
   },
+  // It follows the settlement, or a write failure after which the log still owes the request.
+  'request outcome unknown'() {
+    return KEPT;
+  },
   'request halted'(view, notice) {
     const { action, seq, reason } = notice.details;
     const halt: PendingHalt = { action, seq, reason };

@@ -52,6 +52,7 @@ const SAMPLES: { readonly [M in keyof RequestNoticeDetails]: Sample<M> } = {
   'request settled': { producer: HOST_REF, details: { requestId: 'r', attempt: 1, outcome: 'success' } },
   'request cancelled': { producer: HOST_REF, details: { requestId: 'r', reason: 'operator' } },
   'request abandoned': { producer: HOST_REF, details: { requestId: 'r', attempts: 3 } },
+  'request outcome unknown': { producer: HOST_REF, details: { requestId: 'r', rewoundAt: 4 } },
   'request halted': { producer: HOST_REF, details: { action: 'cancel', seq: 5, reason: 'operator' } },
   'request write failed': { producer: HOST_REF, details: { requestId: 'r', op: 'settled', code: 'STORE_UNAVAILABLE', error: 'down' } },
   'steer taken': { producer: TURN, details: { requestId: 'r' } },
@@ -191,7 +192,7 @@ describe('foldRequestView: rules', () => {
     expect([...view]).toEqual([['a', { kind: 'settled', attempt: 1, outcome: 'failure' }], ['b', { kind: 'settled', attempt: 2, outcome: 'success' }]]);
   });
 
-  test.each(['request cancelled', 'request abandoned'])('%s on an owed request is kept: the log still owes it after a failed settlement write', (message) => {
+  test.each(['request cancelled', 'request abandoned', 'request outcome unknown'])('%s on an owed request is kept: the log still owes it after a failed settlement write', (message) => {
     const view = viewOf([['r', OWED]]);
 
     expect(foldRequestView(view, fromHost(message, { requestId: 'r', reason: 'operator', attempts: 3 }))).toEqual({ kind: 'kept' });

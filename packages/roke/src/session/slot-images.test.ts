@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CoreErrors } from '../core/index.js';
@@ -13,7 +13,7 @@ import { userText } from '../runtime/session-fold.fixtures.js';
 import { SessionLog } from './session-log.js';
 import { Database as SlotDatabase } from './sqlite.js';
 import { SLOT_PAGE_SIZE, sqliteStore } from './sqlite-store.js';
-import type { SlotEvent, SqliteStore } from './sqlite-store.js';
+import type { SlotEvent, SlotImagePointer, SqliteStore } from './sqlite-store.js';
 import { currentLineage } from './change-feed.fixtures.js';
 
 const root = mkdtempSync(join(tmpdir(), 'slot-images-'));
@@ -30,7 +30,7 @@ async function keys(blobs: Blobs, prefix: string): Promise<string[]> {
   return (await collect(blobs.list(prefix))).sort();
 }
 
-async function pointer(blobs: Blobs, index: number): Promise<{ key: string; epoch: number; head: number; lineage: number } | undefined> {
+async function pointer(blobs: Blobs, index: number): Promise<SlotImagePointer | undefined> {
   const stored = await blobs.get(`slots/${index}/current`);
 
   return stored ? JSON.parse(new TextDecoder().decode(stored.bytes)) : undefined;
@@ -562,7 +562,7 @@ describe('slot images', () => {
 
     expect(log.store.openHandles).toBe(0);
     expect(results).toEqual([
-      { kind: 'imaged', slot: 0, key: 'slots/0/1-2.db' },
+      { kind: 'imaged', slot: 0, key: 'slots/0/1-2.db', handoff: true },
       { kind: 'fenced', slot: 1, epoch: 1, claimedBy: 2 },
     ]);
   });
@@ -1175,7 +1175,7 @@ describe('fencing and slot events', () => {
       { kind: 'fenced', slot: 0, epoch: 1, claimedBy: 2 },
     ]);
     expect(secondEvents).toEqual([
-      { kind: 'restored', slot: 0, key: 'slots/0/1-2.db', epoch: 1, head: 2 },
+      { kind: 'restored', slot: 0, key: 'slots/0/1-2.db', epoch: 1, head: 2, handoff: false },
       { kind: 'claimed', slot: 0, epoch: 2 },
       { kind: 'imaged', slot: 0, key: 'slots/0/2-2.db' },
       { kind: 'branched', slot: 0, sessionId: forkId, branch: 'fork', origin: { sessionId, seq: 1 } },
@@ -1345,7 +1345,7 @@ describe('closeSlot', () => {
     await saveWith(log, leaving, [userText('in slot zero')]);
     const { session: staying } = await log.create('agent', 'u1');
 
-    expect(await log.store.closeSlot(0)).toEqual({ kind: 'imaged', slot: 0, key: 'slots/0/1-2.db' });
+    expect(await log.store.closeSlot(0)).toEqual({ kind: 'imaged', slot: 0, key: 'slots/0/1-2.db', handoff: true });
     expect(log.store.openHandles).toBe(1);
     expect((await saveWith(log, staying, [userText('in slot one')])).kinds).toEqual(['entry', 'state']);
     expect(await log.store.closeSlot(0)).toBeUndefined();
@@ -1522,5 +1522,335 @@ describe('closeSlot', () => {
     expect(closed?.kind === 'imaged' ? closed.key : undefined).toBe(firstKey);
     expect(store.openHandles).toBe(0);
     store.closeHandles();
+  });
+});
+
+describe('handoff', () => {
+  const FILE = 'slot-0000.db';
+
+  /** Opens `dir`, or a new empty one, on the sink. */
+  function node(blobs: Blobs | undefined, dir = fresh()): { log: SessionLog<SqliteStore>; dir: string; events: SlotEvent[] } {
+    const log = new SessionLog(sqliteStore({ dir, slots: 1, blobs }));
+
+    return { log, dir, events: observed(log) };
+  }
+
+  /** A node that wrote two sessions of `u1`, not yet imaged. */
+  async function source(blobs: Blobs): Promise<ReturnType<typeof node> & { one: string; two: string }> {
+    const opened = node(blobs);
+
+    return { ...opened, one: await seedSession(opened.log, 'one'), two: await seedSession(opened.log, 'two') };
+  }
+
+  async function rewoundOf(log: SessionLog<SqliteStore>, ...sessionIds: string[]): Promise<boolean[]> {
+    return Promise.all(sessionIds.map(async (sessionId) => (await log.store.read(sessionId))!.rewound === true));
+  }
+
+  function restoresOf(events: readonly SlotEvent[]): boolean[] {
+    return events.flatMap((event) => (event.kind === 'restored' ? [event.handoff] : []));
+  }
+
+  async function append(log: SessionLog<SqliteStore>, sessionId: string): Promise<void> {
+    await saveWith(log, (await log.get(sessionId))!, [userText('again')]);
+  }
+
+  function hasSidecar(dir: string): boolean {
+    return existsSync(join(dir, `${FILE}.handoff`));
+  }
+
+  test.each(['closeSlot', 'close'] as const)('%s publishes the image as a handoff and leaves its sidecar', async (by) => {
+    const blobs = new MemoryBlobs();
+    const { log, dir, events } = await source(blobs);
+
+    expect(await (by === 'close' ? log.store.close().then(([image]) => image) : log.store.closeSlot(0))).toMatchObject({ kind: 'imaged', handoff: true });
+    expect(await pointer(blobs, 0)).toMatchObject({ handoff: true });
+    expect(hasSidecar(dir)).toBe(true);
+    expect(events.at(-1)).toMatchObject({ kind: 'imaged', handoff: true });
+  });
+
+  test('closing a slot already imaged at its head publishes the same image as a handoff', async () => {
+    const blobs = new MemoryBlobs();
+    const { log } = await source(blobs);
+    const key = await log.store.imageSlot(0);
+
+    expect(await log.store.closeSlot(0)).toEqual({ kind: 'imaged', slot: 0, key, handoff: true });
+    expect(await pointer(blobs, 0)).toMatchObject({ key, handoff: true });
+  });
+
+  test('imageSlot and imageAll never publish one: the slot may be written after them', async () => {
+    const blobs = new MemoryBlobs();
+    const { log, dir, one } = await source(blobs);
+    await log.store.imageSlot(0);
+
+    expect(await pointer(blobs, 0)).not.toHaveProperty('handoff');
+
+    await append(log, one);
+
+    expect(await log.store.imageAll()).toEqual([{ kind: 'imaged', slot: 0, key: expect.any(String) }]);
+    expect(await pointer(blobs, 0)).not.toHaveProperty('handoff');
+    expect(hasSidecar(dir)).toBe(false);
+  });
+
+  test('one restore takes a handoff and reads nothing as rewound; the next restores the same image with every session rewound', async () => {
+    const blobs = new MemoryBlobs();
+    const { log, one, two } = await source(blobs);
+    await log.store.close();
+    const first = node(blobs);
+    const second = node(blobs);
+
+    expect(await rewoundOf(first.log, one, two)).toEqual([false, false]);
+    expect(restoresOf(first.events)).toEqual([true]);
+    expect(await pointer(blobs, 0)).toEqual({ key: 'slots/0/1-4.db', epoch: 1, head: 4, lineage: await currentLineage(first.log.store) });
+    expect(await rewoundOf(second.log, one, two)).toEqual([true, true]);
+    expect(restoresOf(second.events)).toEqual([false]);
+
+    await append(second.log, one);
+    await append(first.log, one);
+    await first.log.store.imageSlot(0);
+
+    await expect(second.log.store.imageSlot(0)).rejects.toMatchObject({ code: 'SLOT_FENCED' });
+  });
+
+  test('a restore that loses the swap for a handoff restores as from any other image', async () => {
+    const inner = new MemoryBlobs();
+    const { log, one } = await source(inner);
+    await log.store.close();
+    const rival = node(inner);
+    const loser = node(interposed(inner, async () => void await rival.log.get(one)));
+
+    expect(await rewoundOf(loser.log, one)).toEqual([true]);
+    expect(restoresOf(loser.events)).toEqual([false]);
+    expect(restoresOf(rival.events)).toEqual([true]);
+  });
+
+  test('after any other restore a session reads as rewound until its first append, across reopens', async () => {
+    const blobs = new MemoryBlobs();
+    const { log, one, two } = await source(blobs);
+    await log.store.imageSlot(0);
+    const restored = node(blobs);
+
+    expect(await rewoundOf(restored.log, one, two)).toEqual([true, true]);
+
+    await append(restored.log, one);
+
+    expect(await rewoundOf(restored.log, one, two)).toEqual([false, true]);
+
+    restored.log.store.closeHandles();
+
+    expect(await rewoundOf(node(blobs, restored.dir).log, one, two)).toEqual([false, true]);
+  });
+
+  test('a session not written since such a restore stays rewound through a later handoff', async () => {
+    const blobs = new MemoryBlobs();
+    const { log, one, two } = await source(blobs);
+    await log.store.imageSlot(0);
+    const restored = node(blobs);
+    await append(restored.log, one);
+    await restored.log.store.close();
+    const next = node(blobs);
+
+    expect(await rewoundOf(next.log, one, two)).toEqual([false, true]);
+    expect(restoresOf(next.events)).toEqual([true]);
+  });
+
+  test('delete and erase leave no session id in the marks', async () => {
+    const blobs = new MemoryBlobs();
+    const { log, one, two } = await source(blobs);
+    await log.store.imageSlot(0);
+    const restored = node(blobs);
+
+    function marks(): string[] {
+      const db = new Database(join(restored.dir, FILE), { readonly: true });
+      const rows = db.prepare<{ key: string }, []>("SELECT key FROM meta WHERE key LIKE 'rewound:%'").all();
+      db.close();
+
+      return rows.map(({ key }) => key);
+    }
+
+    await restored.log.delete(one);
+
+    expect(marks()).toEqual([`rewound:${two}`]);
+
+    await restored.log.erase('u1');
+
+    expect(marks()).toEqual([]);
+  });
+
+  test('reopening the file takes the handoff back before it serves, so a restore made after is rewound', async () => {
+    const blobs = new MemoryBlobs();
+    const { log, dir, one } = await source(blobs);
+    await log.store.close();
+    const again = node(blobs, dir);
+
+    expect(await rewoundOf(again.log, one)).toEqual([false]);
+    expect(await pointer(blobs, 0)).not.toHaveProperty('handoff');
+    expect(hasSidecar(dir)).toBe(false);
+    expect(restoresOf(again.events)).toEqual([]);
+    expect(await rewoundOf(node(blobs).log, one)).toEqual([true]);
+
+    await append(again.log, one);
+
+    expect(await again.log.store.closeSlot(0)).toMatchObject({ kind: 'imaged', handoff: true });
+  });
+
+  test('a file whose handoff another copy took is fenced at open, and says which files to delete', async () => {
+    const blobs = new MemoryBlobs();
+    const { log, dir, one } = await source(blobs);
+    await log.store.close();
+    const taker = node(blobs);
+    await append(taker.log, one);
+
+    for (let restart = 0; restart < 2; ++restart) {
+      const stale = node(blobs, dir);
+      const claim = stale.log.store.claim(one);
+
+      await expect(claim).rejects.toMatchObject({ code: 'SESSION_FENCED' });
+      await expect(claim).rejects.toThrow(`delete ${join(dir, FILE)}, ${join(dir, FILE)}-wal, ${join(dir, FILE)}-shm and ${join(dir, FILE)}.handoff`);
+      expect(await stale.log.store.read(one)).toMatchObject({ head: 2 });
+      stale.log.store.closeHandles();
+    }
+
+    await append(taker.log, one);
+  });
+
+  test('a write that arrives while the slot closes lands after the handoff, through a handle that took it back', async () => {
+    const inner = new MemoryBlobs();
+    const late: Promise<void>[] = [];
+    const { log, one } = await source(interposed(inner, async () => void late.push(log.updateTitle(one, 'late'))));
+
+    expect(await log.store.closeSlot(0)).toMatchObject({ kind: 'imaged', handoff: true });
+    await Promise.all(late);
+
+    expect(late).toHaveLength(1);
+    expect(await pointer(inner, 0)).not.toHaveProperty('handoff');
+    expect((await log.store.meta(one))?.title).toBe('late');
+  });
+
+  test.each(['.db', '/current'])('another process that opens the file while a close puts %s is left with no handoff outstanding', async (at) => {
+    const inner = new MemoryBlobs();
+    let other: ReturnType<typeof node> | undefined;
+    const blobs: Blobs = {
+      async put(key, bytes, options) {
+        if (other === undefined && key.endsWith(at)) {
+          other = node(inner, dir);
+          await append(other.log, one);
+        }
+
+        return inner.put(key, bytes, options);
+      },
+      get: (key) => inner.get(key),
+      list: (prefix) => inner.list(prefix),
+      delete: (key) => inner.delete(key),
+    };
+    const { log, dir, one } = await source(blobs);
+    await log.store.closeSlot(0);
+
+    expect(await pointer(inner, 0)).not.toHaveProperty('handoff');
+    expect(await rewoundOf(node(inner).log, one)).toEqual([true]);
+    await append(other!.log, one);
+  });
+
+  /** A sink whose tag is a hash of the bytes, as S3's etag is: the same bytes put again have the same tag. */
+  function contentTagged(): Blobs {
+    const objects = new Map<string, Uint8Array>();
+    const tagOf = (key: string): string => (objects.has(key) ? String(Bun.hash(objects.get(key)!)) : NO_BLOB);
+
+    return {
+      async put(key, bytes, options) {
+        if (options?.ifMatch !== undefined && options.ifMatch !== tagOf(key)) {
+          throw CoreErrors.BLOB_PRECONDITION_FAILED.create(`blob "${key}" moved`, { key, expected: options.ifMatch, found: tagOf(key) });
+        }
+
+        objects.set(key, new Uint8Array(bytes));
+      },
+      async get(key) {
+        return objects.has(key) ? { bytes: objects.get(key)!, tag: tagOf(key) } : undefined;
+      },
+      async* list(prefix) {
+        yield* [...objects.keys()].filter((key) => key.startsWith(prefix));
+      },
+      async delete(key) {
+        objects.delete(key);
+      },
+    };
+  }
+
+  test('a handoff whose publish timed out cannot land once the file is open again', async () => {
+    const inner = contentTagged();
+    let land: (() => Promise<unknown>) | undefined;
+    const blobs: Blobs = {
+      put(key, bytes, options) {
+        if (land === undefined && new TextDecoder().decode(bytes).includes('"handoff"')) {
+          land = () => inner.put(key, bytes, options);
+
+          return new Promise(() => { });
+        }
+
+        return inner.put(key, bytes, options);
+      },
+      get: (key) => inner.get(key),
+      list: (prefix) => inner.list(prefix),
+      delete: (key) => inner.delete(key),
+    };
+    const { log, dir, one } = await source(blobs);
+    await log.store.imageSlot(0);
+
+    expect(await log.store.closeSlot(0, { timeoutMs: 5 })).toMatchObject({ kind: 'failed' });
+
+    await append(node(blobs, dir).log, one);
+
+    await expect(land!()).rejects.toMatchObject({ code: 'BLOB_PRECONDITION_FAILED' });
+    expect(await pointer(inner, 0)).not.toHaveProperty('handoff');
+  });
+
+  test('a store with no `blobs` refuses a handed-off file, naming the way out, and holds no handle on it', async () => {
+    const { log, dir, one } = await source(new MemoryBlobs());
+    await log.store.close();
+    const without = node(undefined, dir);
+
+    await expect(without.log.get(one)).rejects.toThrow(`Open it with the \`blobs\` it was closed with, or delete ${join(dir, FILE)}.handoff`);
+    expect(without.log.store.openHandles).toBe(0);
+  });
+
+  test('an imageAll under way does not reopen a slot closed before its turn came, which would take the handoff back', async () => {
+    const inner = new MemoryBlobs();
+    let free!: () => void;
+    const held = new Promise<void>((resolve) => { free = resolve; });
+    const store = sqliteStore({ dir: fresh(), slots: 5, blobs: {
+      async put(key, bytes, options) {
+        await (key.startsWith('slots/4/') ? undefined : held);
+
+        return inner.put(key, bytes, options);
+      },
+      get: (key) => inner.get(key),
+      list: (prefix) => inner.list(prefix),
+      delete: (key) => inner.delete(key),
+    } });
+
+    for (let slot = 0; slot < 5; ++slot) {
+      await store.changes(slot, { after: 0 });
+    }
+
+    const imaging = store.imageAll();
+
+    expect(await store.closeSlot(4)).toMatchObject({ kind: 'imaged', handoff: true });
+
+    free();
+
+    expect((await imaging).map(({ slot }) => slot)).toEqual([0, 1, 2, 3]);
+    expect(await pointer(inner, 4)).toMatchObject({ handoff: true });
+    store.closeHandles();
+  });
+
+  test('a write-ahead log left beside a deleted slot file is not replayed over the restored image', async () => {
+    const blobs = new MemoryBlobs();
+    const { log, dir, one } = await source(blobs);
+    await log.store.imageSlot(0);
+    await append(log, one);
+    const target = fresh();
+    copyFileSync(join(dir, `${FILE}-wal`), join(target, `${FILE}-wal`));
+    const restored = node(blobs, target);
+
+    expect(await restored.log.store.read(one)).toMatchObject({ head: 2, rewound: true });
   });
 });

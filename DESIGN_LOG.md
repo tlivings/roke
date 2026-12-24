@@ -715,6 +715,32 @@ would, under the same bounds and `aroundActionCall`, so a hook is a second body 
 (axiom 9); evidence the kernel cannot check is not its record, and unknown stays unknown in the log
 (axiom 5).
 
+### A restored copy that may be behind says so in the log, and nothing open in it is run
+
+**Decision.** A store reports `rewound` on the read of a session whose copy may be behind what an
+earlier owner committed, until the session's first append. The log writes a `rewound` record as the
+first row of that append, and until then folds the read as if the record were at `head + 1`. The
+record flags every request pending below it, voids a pause, and makes every call open on an earlier
+decision outcome unknown, with or without an intent, idempotent or not. The host settles a flagged
+request `REQUEST_OUTCOME_UNKNOWN` without running it; the loop refuses a turn for one. A restore
+that took a handoff reports nothing.
+
+**Why.** "No intent, so no body started" is true of a log and false of an older copy of it: the copy
+cannot show an intent written after it. The same gap let a retry, the session's next turn, a resume
+and a delegate's parent each run what had already run on the lost node. The kernel never guesses
+(non-goal 8), and here the honest fact is that the copy cannot say.
+
+**Rejected.** Replaying after every restore: the double run. Treating every restore as unknown: a
+planned move would settle every queued request unrun. The store writing the record at restore: a
+store moves strings and authors no fact. A slot-wide watermark in place of a per-session mark: a
+session never written since an earlier restore would lose its mark at the next clean one. Reusing
+`halt`: it covers requests, not calls or a pause, and reads as a cancel, which says the work did not
+run. Keeping a pause: its resume may have been claimed and its gated body run after the image.
+Re-running an idempotent call left open: it is safe, but the request that owed it is not live, the
+fold cannot know idempotency, and the model can call it again for one round trip. Reporting the
+turns the image never saw: nothing records them, so the limit is documented. A reconciliation hook:
+rejected under "Recovery is at-most-once" for the same reason.
+
 ### An action phase answers every call it leaves open; it never rolls back
 
 **Decision.** Every exit of the action phase that leaves calls without results answers them from one
@@ -1309,7 +1335,11 @@ on `busy_timeout` and reads the fresh epoch inside its transaction; a newer epoc
 handle, while read-only snapshots (`changes`) stay deferred (`BEGIN`) and take no write lock. A
 released slot's epoch takes the lease's floor. Slot facts are events the host republishes. Every
 slot connection, read-only ones and the image worker's included, waits up to 250 ms on another
-process's lock before failing.
+process's lock before failing. A handle that images as it closes publishes a handoff: the pointer
+says `handoff`, and a sidecar beside the file makes the next open of that file swap the mark off
+before it serves. A restore swaps a handoff pointer onto its own lineage before its file exists, so
+one copy takes a handoff. Any other restore marks every session it holds `rewound` in the file's
+`meta`, and the mark stays until that session's first append.
 
 **Why.** Epochs are counted per file, so two copies created on two disks both claimed epoch 1 and
 each image replaced the other's history silently. A restore keeping its source's lineage could not
@@ -1323,7 +1353,11 @@ surfacing `database is locked` instead of finishing or fencing. Both drivers are
 the wait blocks every session the process serves; 250 ms covers an open and a claim on a loaded
 machine and keeps the stall short. The wait polls and is not fair: a process that opens and closes
 the file in a tight loop can retake the lock at every poll until another's wait runs out. A host opens
-a slot once and holds it, so nothing in the kernel does this.
+a slot once and holds it, so nothing in the kernel does this. An image is older than the log it
+copies, and a restore replayed what the image showed as owed: a request admitted before the image
+and finished after it ran twice. The closing handle writes the sidecar and then checks the file's
+epoch; an opening one claims the epoch and then looks for the sidecar. Whichever is second sees the
+other, so no process holds the file while its handoff stands.
 
 **Rejected.** A chain of ancestors: one parent link accepts the only safe cursors, and a cursor from
 two restores back gets a conservative reset. A fence checked only against the pointer: it fenced
@@ -1333,7 +1367,15 @@ loser, failed the turn. A multi-second timeout: it stalls every session the proc
 timeout as a `SqliteStoreOptions` field: no consumer needs another value. Deferred write
 transactions that catch `SQLITE_BUSY` and re-read the epoch: they fail a writer that started before
 a rival opened, cannot tell snapshot contention from an exhausted timeout when the rival did not
-bump the epoch, and duplicate catch-and-recheck logic across every write path.
+bump the epoch, and duplicate catch-and-recheck logic across every write path. Requiring a drain
+before a handoff: a turn that outlives the close cannot write its intent without opening a new
+handle, and that open revokes the mark, so the proof does not depend on the drain. Reading the
+pointer at every cold open: only a file with a sidecar pays it. Leaving the pointer alone when it
+shows no handoff to take back: a publish that timed out could land after the check. Deleting the
+local file after a handoff: every clean restart would download every slot. A lease or manifest
+naming the taker: the pointer's lineage already says whose it is. Restoring automatically over a
+stale file whose handoff was taken: it would turn a zombie writer's append into a restore; the
+handle is fenced and the operator deletes the file.
 
 ### Projections resume from the change feed, and the feed tells a consumer what it cannot show
 

@@ -27,13 +27,6 @@ import type { TurnInput } from './turn.js';
 import { ACTION_NAMES } from './simulation-schedule.fixtures.js';
 import type { ActionName, Operation, Phase, Schedule } from './simulation-schedule.fixtures.js';
 
-/**
- * Whether an image that was not a clean handoff restores with its pending work reported uncertain
- * and not run again. While it is `false`, a request pending in a lost node's last image is left out
- * of the per-request effect check: it runs again, and the image cannot say what already ran.
- */
-const UNCLEAN_RESTORE = false;
-
 const OWNER = 'u1';
 const CLOSE_TIMEOUT_MS = 60;
 const TURN_LIMIT_MS = 600_000;
@@ -178,8 +171,10 @@ class World {
   private readonly requests = new Map<string, Request>();
   /** By the schedule's session number. An id is derived from its owner and handle, so every process gives the same one. */
   private readonly sessionIds = new Map<number, string>();
-  /** Requests whose effects a lost node took out of the log's sight: outside the per-request guarantee. */
+  /** Requests a lost node's last image never saw: outside the per-request guarantee, since sending one again admits it anew. */
   private readonly unknowable = new Set<string>();
+  /** Requests a lost node's last image showed as pending: each is settled as unknown, and never run again. */
+  private readonly uncertain = new Set<string>();
   private readonly processes = new Set<Process>();
   private readonly broken: InvariantBroken[] = [];
   private readonly root: string;
@@ -526,6 +521,10 @@ class World {
         return this.serve(operation.over === 'session' ? this.current.raw : undefined);
       case 'move':
         return this.move(operation);
+      case 'restart':
+        await this.handOff('close', operation.drain);
+
+        return this.serve();
       case 'lose node':
         this.killAll();
 
@@ -614,6 +613,13 @@ class World {
   }
 
   private async move({ by, drain }: Extract<Operation, { kind: 'move' }>): Promise<void> {
+    // Only a handoff says nothing was written after the image. A close the clock cut short leaves
+    // whatever image came before it, as a lost node does.
+    await this.restore(await this.handOff(by, drain));
+  }
+
+  /** Whether the last image is a handoff. No process is left either way. */
+  private async handOff(by: 'close' | 'release', drain: boolean): Promise<boolean> {
     const { host, raw } = this.current;
 
     for (const process of [...this.processes]) {
@@ -634,10 +640,11 @@ class World {
     }
 
     const image = await closing;
-    this.note(`handed off with its last image ${image?.kind ?? 'missing'}`);
+    const handoff = image?.kind === 'imaged' && image.handoff === true;
+    this.note(`closed with its last image ${image?.kind ?? 'missing'}${handoff ? ', a handoff' : ''}`);
     this.killAll();
-    // A close the clock cut short leaves whatever image came before it, as a lost node does.
-    await this.restore(image?.kind === 'imaged');
+
+    return handoff;
   }
 
   /** A node with an empty disk serves what the last image holds, and no more. */
@@ -660,9 +667,7 @@ class World {
 
       request.answers.length = 0;
 
-      if (!pending || !UNCLEAN_RESTORE) {
-        this.unknowable.add(request.requestId);
-      }
+      (pending ? this.uncertain : this.unknowable).add(request.requestId);
     }
 
     this.dir = this.newDirectory('node');
@@ -745,6 +750,10 @@ class World {
 
     holds('an acknowledged request is in the log', [], requests.filter(({ requestId, acknowledged }) => acknowledged && !admitted.includes(requestId)).map(({ requestId }) => requestId));
     holds('each admitted request settles exactly once', [...admitted].sort(), settlements.map(({ requestId }) => requestId).sort());
+
+    const uncertain = requests.filter(({ requestId }) => this.uncertain.has(requestId)).map(({ requestId }) => requestId);
+    const settledUnknown = settlements.filter(({ requestId, result }) => uncertain.includes(requestId) && result.error?.code === CoreErrors.REQUEST_OUTCOME_UNKNOWN.code);
+    holds('a request pending in a lost node\'s image settles as unknown', [...uncertain].sort(), settledUnknown.map(({ requestId }) => requestId).sort());
 
     for (const { requestId, answers } of requests) {
       const result = settlements.find((settlement) => settlement.requestId === requestId)?.result;

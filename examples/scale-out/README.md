@@ -94,7 +94,8 @@ one process only; that is safe here because each slot has one writer, the node t
   calls `/admin/release` on the old owner, which runs `host.release(slot)` and returns the epoch
   the slot's file was last claimed under; the lease service transfers the lease with an epoch
   above it; the new owner's `/admin/acquire` refreshes its table and runs
-  `host.recover({ slots: [slot] })`, whose first touch restores the slot from its image, and the
+  `host.recover({ slots: [slot] })`, whose first touch takes the handoff the release published and
+  restores the slot from it, so what the slot still owed runs there, and the
   host images it at once. Measured: slot 23, with 3 sessions sending, moved in 238 to 316 ms
   across three runs, the release itself 66 to 113 ms (`drained: true`), with 0 acknowledged turns
   lost and 225 turns acknowledged on the slot's new owner in the 5 s after it.
@@ -118,7 +119,8 @@ driver has no lost-volume step):
   it was acknowledged, so the restarted node folds back to exactly what clients were told.
 - **Only a lost volume falls back to the image**, and loses what landed since the slot's last
   image: there up to 2 s of turns per session. The image interval is the recovery point for disk
-  loss, not for crashes.
+  loss, not for crashes. A request that image shows pending settles `REQUEST_OUTCOME_UNKNOWN` and is
+  not run again (`docs/storage.md`, "Restoring a slot").
 - **The outage is the restart, not the drain.** The drain took 355 ms; most of the 2.9 s is the
   container stopping and starting.
 
