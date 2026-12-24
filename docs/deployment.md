@@ -344,11 +344,12 @@ takes far less. Over a shared store a rolling restart is the same, and the new w
 `recover()` picks up what the old one left pending.
 
 Before upgrading, test recovery against an isolated copy of your sessions with external
-actions disabled or simulated. Keep the original files and images. Roke has no migration,
-rolling upgrade or rollback across schema versions. A kernel that encounters an incompatible
-slot schema (`SLOT_SCHEMA_VERSION`) or record version (`SESSION_RECORD_VERSION`) refuses it
-with `SLOT_SCHEMA_MISMATCH` or `RECORD_VERSION_UNSUPPORTED`. Use a compatible version to read
-the original data. Deleting a slot and its images discards the sessions in it.
+actions disabled or simulated. Keep the original files and images. Roke has no migration and no
+rollback: a release reads what earlier releases wrote at the same `SLOT_SCHEMA_VERSION` and
+`SESSION_RECORD_VERSION`, and an earlier release refuses what a later one wrote, so upgrade
+every reader before any writer. The refusals, and when each version rises, are in
+[storage](storage.md#compatibility-across-releases). Deleting a slot and its images discards the
+sessions in it.
 
 ## Operational boundaries
 

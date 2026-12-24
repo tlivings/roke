@@ -142,6 +142,8 @@ loosen a bound to make one pass.
 forced it under **Why**, and the old text under **Rejected**. No dates, SHAs or internal names:
 the log ships publicly. A bug fix that
   restores a documented contract needs only the CHANGELOG.
+- **A release sample**, for a version bump: `bun scripts/session-sample.ts`, committed with the bump
+  (`docs/storage.md`, "Compatibility across releases", which also says when a stored version rises).
 - **Docs that restate what changed**: grep both READMEs (`README.md`, `packages/roke/README.md`),
   `packages/roke/AGENTS.md`, `ARCHITECTURE.md`, `docs/` and the example READMEs for the old name
   or behavior. Axiom 6: a document that disagrees with the code is a bug.

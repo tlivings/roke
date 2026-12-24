@@ -43,6 +43,17 @@ function codeOf(run: () => unknown): string {
   return 'no-throw';
 }
 
+function errorOf(run: () => unknown): unknown {
+  try {
+    run();
+  }
+  catch (error) {
+    return error;
+  }
+
+  return undefined;
+}
+
 function words(text: string): [{ type: 'text'; text: string }] {
   return [{ type: 'text', text }];
 }
@@ -565,21 +576,21 @@ describe('reenter pause persistence', () => {
 describe('read closure — interpreted objects stay loud', () => {
   test('an unknown key on the envelope is refused', () => {
     expect(codeOf(() => parseSessionRecord({ ...envelope, branch: 'x', kind: 'action-intent', anchor: '1', actionIds: ['t'] })))
-      .toBe('VALIDATION_FAILED');
+      .toBe('RECORD_VERSION_UNSUPPORTED');
   });
 
   // The most-repeated fatal across all four candidate designs: ignoring an unknown operation key
   // applies a proper subset of the writer's transaction and reports success.
   test('an unknown compaction operation is refused rather than partially applied', () => {
     expect(codeOf(() => parseSessionRecord({ ...envelope, kind: 'compaction', reason: 'rollback', dropFrom: '2' })))
-      .toBe('VALIDATION_FAILED');
+      .toBe('RECORD_VERSION_UNSUPPORTED');
   });
 
   test('an unknown key on a compaction insert wrapper is refused', () => {
     const base = { ...envelope, kind: 'compaction', reason: 'compaction' };
 
     expect(codeOf(() => parseSessionRecord({ ...base, insert: [{ before: 'end', summaries: [{ body: 's' }], position: 'after' }] })))
-      .toBe('VALIDATION_FAILED');
+      .toBe('RECORD_VERSION_UNSUPPORTED');
   });
 
   test('an unknown control-state, pause or tokenUsage key is refused', () => {
@@ -590,21 +601,35 @@ describe('read closure — interpreted objects stay loud', () => {
       state: { sessionState: {}, retainedFromSeq: 1, ...extra },
     });
 
-    expect(codeOf(() => parseSessionRecord(state({ watermark: 3 })))).toBe('VALIDATION_FAILED');
+    expect(codeOf(() => parseSessionRecord(state({ watermark: 3 })))).toBe('RECORD_VERSION_UNSUPPORTED');
     expect(codeOf(() => parseSessionRecord(state({
       pause: { reason: 'budget_exhausted', timestamp: 1, terminationMessage: 'x', gatedToolUseIds: [] },
-    })))).toBe('VALIDATION_FAILED');
+    })))).toBe('RECORD_VERSION_UNSUPPORTED');
     expect(codeOf(() => parseSessionRecord(state({
       tokenUsage: {
         inputTokens: 1, outputTokens: 1, totalTokens: 2, cacheReadInputTokens: 0, cacheWriteInputTokens: 0,
         reasoningTokens: 5,
       },
-    })))).toBe('VALIDATION_FAILED');
+    })))).toBe('RECORD_VERSION_UNSUPPORTED');
   });
 
   test('an unknown action-intent key is refused', () => {
     expect(codeOf(() => parseSessionRecord({ ...envelope, kind: 'action-intent', anchor: '1', actionIds: ['t'], safe: true })))
-      .toBe('VALIDATION_FAILED');
+      .toBe('RECORD_VERSION_UNSUPPORTED');
+  });
+
+  test('an unknown key at the current version is named by its path', () => {
+    const state = { ...envelope, kind: 'state', pin: 'none', state: { sessionState: {}, retainedFromSeq: 1, watermark: 3 } };
+
+    expect(errorOf(() => parseSessionRecord({ ...envelope, ...answer, sessionStateV2: {} }))).toMatchObject({
+      code: 'RECORD_VERSION_UNSUPPORTED',
+      details: { found: SESSION_RECORD_VERSION, supported: SESSION_RECORD_VERSION, unknownKeys: ['sessionStateV2'] },
+    });
+    expect(errorOf(() => parseSessionRecord(state))).toMatchObject({ details: { unknownKeys: ['state.watermark'] } });
+  });
+
+  test('an unknown key beside another fault is a broken record', () => {
+    expect(codeOf(() => parseSessionRecord({ ...envelope, ...answer, sessionStateV2: {}, seq: 0 }))).toBe('VALIDATION_FAILED');
   });
 });
 
@@ -703,9 +728,13 @@ describe('request records', () => {
     expect(parseSessionRecord({ ...envelope, ...state(decided) })).toEqual({ ...envelope, ...state(decided) } as SessionRecord);
     expect(prepareRecordBody(state({}))).toEqual(state({}) as SessionRecordBody);
 
-    for (const refused of [{ requestId: 'x'.repeat(257) }, { decisions: [{ actionId: 't1', kind: 'maybe' }] }, { decisions: [{ actionId: 't1', kind: 'allow', input: {} }] }]) {
+    for (const [refused, readCode] of [
+      [{ requestId: 'x'.repeat(257) }, 'VALIDATION_FAILED'],
+      [{ decisions: [{ actionId: 't1', kind: 'maybe' }] }, 'VALIDATION_FAILED'],
+      [{ decisions: [{ actionId: 't1', kind: 'allow', input: {} }] }, 'RECORD_VERSION_UNSUPPORTED'],
+    ] as const) {
       expect(codeOf(() => prepareRecordBody(state(refused)))).toBe('VALIDATION_FAILED');
-      expect(codeOf(() => parseSessionRecord({ ...envelope, ...state(refused) }))).toBe('VALIDATION_FAILED');
+      expect(codeOf(() => parseSessionRecord({ ...envelope, ...state(refused) }))).toBe(readCode);
     }
   });
 

@@ -838,6 +838,23 @@ describe('SessionLog', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  test('a record holding a key this kernel does not define fails hydrate as a newer release\'s', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'session-log-'));
+    const log = new SessionLog(sqliteStore({ dir, slots: 1 }));
+    const session = await seeded(log);
+    log.store.closeHandles();
+    log.evictAll();
+
+    const db = new Database(join(dir, 'slot-0000.db'));
+    const row = db.prepare<{ stored: string }, [string]>('SELECT stored FROM records WHERE session_id = ? AND seq = 1').get(session.sessionId)!;
+    db.prepare('UPDATE records SET stored = ? WHERE session_id = ? AND seq = 1').run(JSON.stringify({ ...JSON.parse(row.stored), later: 1 }), session.sessionId);
+    db.close();
+
+    await expect(new SessionLog(sqliteStore({ dir, slots: 1 })).get(session.sessionId)).rejects.toMatchObject({ code: 'RECORD_VERSION_UNSUPPORTED', details: { unknownKeys: ['later'] } });
+
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test('on disk, a session survives closing every handle and lands in its user\'s slot', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'session-log-'));
     const log = new SessionLog(sqliteStore({ dir, slots: 8 }));

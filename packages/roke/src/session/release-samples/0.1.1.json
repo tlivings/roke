@@ -1,0 +1,197 @@
+{
+  "release": "0.1.1",
+  "commit": "5050d3cd1c842552619232c398fe9c8d823996af",
+  "sessionId": "0.f07c2ba3df714fdda443b9bf33129dd0",
+  "slotSchemaVersion": 1,
+  "pageSize": 16384,
+  "schema": [
+    {
+      "type": "table",
+      "name": "sessions",
+      "sql": "CREATE TABLE sessions (\n    session_id TEXT PRIMARY KEY,\n    owner_id TEXT NOT NULL,\n    harness_id TEXT NOT NULL,\n    title TEXT,\n    created_at INTEGER NOT NULL,\n    last_activity INTEGER NOT NULL,\n    head INTEGER NOT NULL DEFAULT 0,\n    pending INTEGER NOT NULL DEFAULT 0,\n    floor INTEGER NOT NULL DEFAULT 1,\n    floored_at INTEGER NOT NULL DEFAULT 0,\n    owner_epoch INTEGER NOT NULL DEFAULT 0,\n    branch_kind TEXT,\n    origin_session_id TEXT,\n    origin_seq INTEGER,\n    origin_action_id TEXT,\n    CHECK ((branch_kind IS NULL) = (origin_session_id IS NULL) AND (branch_kind IS NULL) = (origin_seq IS NULL) AND (branch_kind IS NOT NULL OR origin_action_id IS NULL))\n  )"
+    },
+    {
+      "type": "index",
+      "name": "sessions_by_owner",
+      "sql": "CREATE INDEX sessions_by_owner ON sessions (owner_id, last_activity DESC)"
+    },
+    {
+      "type": "index",
+      "name": "sessions_listed_by_owner",
+      "sql": "CREATE INDEX sessions_listed_by_owner ON sessions (owner_id, last_activity DESC) WHERE branch_kind IS NOT 'delegate'"
+    },
+    {
+      "type": "index",
+      "name": "sessions_by_origin",
+      "sql": "CREATE INDEX sessions_by_origin ON sessions (origin_session_id)"
+    },
+    {
+      "type": "table",
+      "name": "records",
+      "sql": "CREATE TABLE records (\n    session_id TEXT NOT NULL,\n    seq INTEGER NOT NULL,\n    kind TEXT NOT NULL,\n    stored TEXT NOT NULL,\n    PRIMARY KEY (session_id, seq)\n  ) WITHOUT ROWID"
+    },
+    {
+      "type": "table",
+      "name": "entry_text",
+      "sql": "CREATE VIRTUAL TABLE entry_text USING fts5(text, session_id UNINDEXED, id UNINDEXED, seq UNINDEXED, kind UNINDEXED)"
+    },
+    {
+      "type": "table",
+      "name": "text_rows",
+      "sql": "CREATE TABLE text_rows (\n    session_id TEXT NOT NULL,\n    seq INTEGER NOT NULL,\n    id TEXT NOT NULL,\n    text_rowid INTEGER NOT NULL,\n    PRIMARY KEY (session_id, seq, text_rowid)\n  ) WITHOUT ROWID"
+    },
+    {
+      "type": "index",
+      "name": "text_rows_by_id",
+      "sql": "CREATE INDEX text_rows_by_id ON text_rows (session_id, id)"
+    },
+    {
+      "type": "table",
+      "name": "changes",
+      "sql": "CREATE TABLE changes (\n    pos INTEGER NOT NULL,\n    session_id TEXT NOT NULL,\n    kind TEXT NOT NULL,\n    from_seq INTEGER,\n    to_seq INTEGER,\n    at INTEGER NOT NULL\n  )"
+    },
+    {
+      "type": "index",
+      "name": "changes_by_pos",
+      "sql": "CREATE INDEX changes_by_pos ON changes (pos)"
+    },
+    {
+      "type": "index",
+      "name": "changes_by_session",
+      "sql": "CREATE INDEX changes_by_session ON changes (session_id)"
+    },
+    {
+      "type": "index",
+      "name": "changes_tombstones",
+      "sql": "CREATE INDEX changes_tombstones ON changes (at) WHERE kind = 'deleted'"
+    },
+    {
+      "type": "table",
+      "name": "meta",
+      "sql": "CREATE TABLE meta (\n    key TEXT PRIMARY KEY,\n    value INTEGER NOT NULL\n  ) WITHOUT ROWID"
+    }
+  ],
+  "rows": {
+    "sessions": [
+      {
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "owner_id": "release-sample",
+        "harness_id": "default",
+        "title": null,
+        "created_at": 1798077047453,
+        "last_activity": 1798077047480,
+        "head": 8,
+        "pending": 0,
+        "floor": 2,
+        "floored_at": 8,
+        "owner_epoch": 2,
+        "branch_kind": null,
+        "origin_session_id": null,
+        "origin_seq": null,
+        "origin_action_id": null
+      }
+    ],
+    "records": [
+      {
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "seq": 2,
+        "kind": "entry",
+        "stored": "{\"v\":1,\"seq\":2,\"epoch\":2,\"at\":1798077047468,\"kind\":\"entry\",\"entry\":\"opening\",\"requestId\":\"sample-1\",\"input\":\"first\"}"
+      },
+      {
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "seq": 3,
+        "kind": "entry",
+        "stored": "{\"v\":1,\"seq\":3,\"epoch\":2,\"at\":1798077047472,\"kind\":\"entry\",\"entry\":\"decision\",\"op\":\"act\",\"actions\":[{\"id\":\"8e6a1b36-14c5-4549-9a28-a6bcf53e51f0\",\"name\":\"lookup\",\"input\":{}}]}"
+      },
+      {
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "seq": 4,
+        "kind": "action-intent",
+        "stored": "{\"v\":1,\"seq\":4,\"epoch\":2,\"at\":1798077047474,\"kind\":\"action-intent\",\"anchor\":\"3\",\"actionIds\":[\"8e6a1b36-14c5-4549-9a28-a6bcf53e51f0\"]}"
+      },
+      {
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "seq": 5,
+        "kind": "entry",
+        "stored": "{\"v\":1,\"seq\":5,\"epoch\":2,\"at\":1798077047476,\"kind\":\"entry\",\"entry\":\"answer\",\"actionId\":\"8e6a1b36-14c5-4549-9a28-a6bcf53e51f0\",\"status\":\"success\",\"output\":\"ok\"}"
+      },
+      {
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "seq": 6,
+        "kind": "entry",
+        "stored": "{\"v\":1,\"seq\":6,\"epoch\":2,\"at\":1798077047477,\"kind\":\"entry\",\"entry\":\"decision\",\"op\":\"finish\",\"text\":\"done\"}"
+      },
+      {
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "seq": 7,
+        "kind": "request",
+        "stored": "{\"v\":1,\"seq\":7,\"epoch\":2,\"at\":1798077047479,\"kind\":\"request\",\"op\":\"settled\",\"requestId\":\"sample-1\",\"attempt\":1,\"result\":{\"text\":\"done\",\"stopReason\":\"finished\",\"outcome\":\"success\",\"metadata\":{\"iterations\":2,\"elapsedMs\":11,\"tokenUsage\":{\"inputTokens\":0,\"outputTokens\":0,\"totalTokens\":0,\"cacheReadInputTokens\":0,\"cacheWriteInputTokens\":0}}}}"
+      },
+      {
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "seq": 8,
+        "kind": "state",
+        "stored": "{\"v\":1,\"seq\":8,\"epoch\":2,\"at\":1798077047480,\"kind\":\"state\",\"state\":{\"sessionState\":{\"calls\":1},\"tokenUsage\":{\"inputTokens\":0,\"outputTokens\":0,\"totalTokens\":0,\"cacheReadInputTokens\":0,\"cacheWriteInputTokens\":0},\"retainedFromSeq\":2},\"pin\":\"none\"}"
+      }
+    ],
+    "entry_text": [],
+    "text_rows": [],
+    "changes": [
+      {
+        "pos": 3,
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "kind": "records",
+        "from_seq": 2,
+        "to_seq": 4,
+        "at": 1798077047474
+      },
+      {
+        "pos": 4,
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "kind": "records",
+        "from_seq": 5,
+        "to_seq": 5,
+        "at": 1798077047477
+      },
+      {
+        "pos": 5,
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "kind": "records",
+        "from_seq": 6,
+        "to_seq": 8,
+        "at": 1798077047480
+      },
+      {
+        "pos": 2,
+        "session_id": "0.f07c2ba3df714fdda443b9bf33129dd0",
+        "kind": "gap",
+        "from_seq": 2,
+        "to_seq": null,
+        "at": 1798077047480
+      }
+    ],
+    "meta": [
+      {
+        "key": "epoch",
+        "value": 1
+      },
+      {
+        "key": "head",
+        "value": 5
+      },
+      {
+        "key": "lineage",
+        "value": 167855028470868
+      },
+      {
+        "key": "slots",
+        "value": 1
+      },
+      {
+        "key": "tombstones_purged_through",
+        "value": 0
+      }
+    ]
+  }
+}

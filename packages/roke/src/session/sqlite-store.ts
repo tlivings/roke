@@ -36,7 +36,7 @@ import type { Lineage, LineageColumns } from './lineage.js';
 
 const IN_MEMORY = ':memory:';
 
-/** A file at any other version or page size is refused, never migrated. */
+/** A file at any other version or page size is refused, never migrated; any change to this DDL raises `SLOT_SCHEMA_VERSION`. */
 const SLOT_SCHEMA = `
   CREATE TABLE sessions (
     session_id TEXT PRIMARY KEY,
@@ -93,6 +93,7 @@ const SLOT_SCHEMA = `
   INSERT INTO meta (key, value) VALUES ('epoch', 0), ('head', 0), ('tombstones_purged_through', 0);
 `;
 
+/** A slot file's `PRAGMA user_version`. When it rises: docs/storage.md, "Compatibility across releases". */
 export const SLOT_SCHEMA_VERSION = 1;
 
 /** Part of the schema. At 4 KB an answer or spine record spills to overflow pages and a cold read pays a seek per page. */

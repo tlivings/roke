@@ -248,6 +248,51 @@ A remote `RecordStore` can be supplied, but its network latency then becomes par
 state path: under `commit: { at: 'turn' }` that path is the admission, the turn's claim, each
 intent and the turn's commit.
 
+## Compatibility across releases
+
+Two constants version what `sqliteStore` keeps: `SLOT_SCHEMA_VERSION` (`roke/session`), a slot
+file's `PRAGMA user_version`, and `SESSION_RECORD_VERSION` (`roke/core`), the `v` on every record.
+A kernel reads exactly one value of each and migrates nothing, so raising either strands every
+session stored before it.
+
+**Promised.** A release reads, folds and continues every session an earlier release wrote at the
+same two versions. `packages/roke/src/session/release-samples.test.ts` proves it against a slot
+written by each published release (`packages/roke/src/session/release-samples/<version>.json`).
+
+**Not promised.** An earlier release reading a later one's data. Upgrade every reader before any
+writer, and do not roll back once the new release has written a session.
+
+**`SESSION_RECORD_VERSION` rises** only when the current reader would refuse, or fold differently,
+a record an earlier release wrote at the current version: a key removed, renamed or retyped, an
+optional key made required, a `kind`, `entry`, `op` or enum member removed, a bound narrowed, a
+fold rule changed for a shape already written. It does not rise for an addition: an optional key,
+a new `kind`, `entry`, `op` or enum member, a wider bound. An addition is written only when the
+feature that needs it is in use (an answer's `sessionState` is written only under a
+`sessionReducer`), and its CHANGELOG entry names it and says "upgrade readers before writers".
+
+**`SLOT_SCHEMA_VERSION` rises** for any change to the `SLOT_SCHEMA` DDL: a table, a column, an
+index, a `CHECK`, the page size. A file is created once and never altered. It does not rise for a
+new `meta` key, when the key is inserted where it is first needed (`INSERT OR IGNORE`), never in
+`SLOT_SCHEMA`'s seed row, and a file without it behaves as it did. Prefer a `meta` key or an
+optional record key to a column.
+
+**What a reader does with what it does not know.**
+
+| It meets | It refuses with |
+|---|---|
+| a slot file at another `user_version` or page size | `SLOT_SCHEMA_MISMATCH` (`details.found`, `details.expected`) |
+| a record at another `v` | `RECORD_VERSION_UNSUPPORTED` (`details.found`, `details.supported`) |
+| a record at its own `v` with a key it does not define | `RECORD_VERSION_UNSUPPORTED` (`details.unknownKeys`): a newer release wrote it; read it with that release or a newer one. Releases 0.1.0 to 0.1.2 report this as `VALIDATION_FAILED`, "Unrecognized key" |
+| a record at its own `v` with a `kind`, `entry`, `op` or enum value it does not know, or any other fault | `VALIDATION_FAILED` |
+
+An unknown key inside a decision's action, or in a settled request's `result`, its `metadata` or its
+`error`, is stripped, not refused, so an older reader drops it in silence.
+
+**At a release.** The commit that bumps `packages/roke/package.json` runs
+`bun scripts/session-sample.ts` and commits the sample; the test fails without it. A published
+release's sample is never regenerated. `bun scripts/session-sample.ts <version> <git-ref>` writes
+one from git history.
+
 ## Writing a store
 
 A `RecordStore` holds a session's facts and metadata and nothing above them; run

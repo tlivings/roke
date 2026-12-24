@@ -372,15 +372,28 @@ from; the schema holds its place and does not walk it. A decision's `body` is ta
 form where the decision is resolved, so `evolve` reads the same value live and on refold. A slot
 file at another schema version is refused. There is no automatic migration across incompatible
 versions. See [deployment](docs/deployment.md#shutdown-and-rolling-deployment) before upgrading.
+A version rises only when the current reader could not read what an earlier release wrote at it; an
+addition (an optional key, a kind, an enum member, a `meta` key) raises none, and an older reader
+refuses it, an unknown key as written by a newer release. A sample slot from every published release
+is read, folded and continued by a test, and its DDL is compared with a new file's.
 
 **Why.** Shape rules are properties of the bytes a conforming writer produces once; a second full
 traversal per row was the largest cost of a cold hydrate. The schema stays because a stale database
 can be told from a current one only by its shape. A migration needs a defined source format and a
-way to verify that the same history survives.
+way to verify that the same history survives. With one version read and no migration, raising a
+version strands every stored session, so it is spent only on a change that already cannot read them.
+A release added an optional answer key at the same version and nothing read an earlier release's
+file, so the contract was whatever the schema happened to accept.
 
 **Rejected.** A trust flag skipping validation for rows this kernel wrote: a modal flag in a
 primitive, and the file is hand-editable. Keeping unknown message keys: they reach providers past
-any redactor. A version bump per change: compatible changes can still read the same records. The per-node
+any redactor. A version bump per change, or for an added optional key: it buys an older reader a
+clearer error by making the new reader refuse every stored session. Stripping an unknown record key
+on read so older releases read newer data: control state is written whole, so the next append erases
+it. A second error code for an unknown key: the remedy is the one for another version. Binary slot
+files as samples: an unreviewable diff, where the text holds the release's own DDL and rows. Building
+samples from the registry: a network call in validate for source the history holds. Reading two
+record versions: a migration by another name. The per-node
 JSON schema on a model field: a second traversal of what the serializer proved, on every write and every cold read.
 
 ## The loop and the model

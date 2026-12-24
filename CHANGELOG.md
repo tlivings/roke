@@ -12,6 +12,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - [Clockwork City](examples/clockwork-city/) lets you rewind a railway simulation, raise the bridge
   and compare the original session with a fork side by side in the browser. The caption shows
   when the east bank loses power or how long it stays lit.
+- Sample sessions written by 0.1.0, 0.1.1 and 0.1.2 are checked in, and a test reads, folds and
+  continues each. `docs/storage.md`, "Compatibility across releases", says when
+  `SESSION_RECORD_VERSION` and `SLOT_SCHEMA_VERSION` rise: an added optional key raises neither.
+
+### Changed
+
+- A stored record at the current record version that holds a key this release does not define
+  is refused with `RECORD_VERSION_UNSUPPORTED` and `details.unknownKeys`, not `VALIDATION_FAILED`:
+  a newer release wrote it. Releases 0.1.0 to 0.1.2 still report it as `VALIDATION_FAILED`.
 
 ### Fixed
 

@@ -1407,10 +1407,12 @@ or action to reconstruct that answer.
 
 ## Durability
 
-Before upgrading, test the new version against an isolated copy of your sessions. Roke rejects
-incompatible slot and record versions. There's no automatic migration or rolling upgrade across
-schema versions. See the
-[deployment guide](https://github.com/ExpediaGroup/roke/blob/main/docs/deployment.md#shutdown-and-rolling-deployment).
+Before upgrading, test the new version against an isolated copy of your sessions. A release reads
+sessions written by earlier releases at the same `SLOT_SCHEMA_VERSION` and
+`SESSION_RECORD_VERSION`; an earlier release refuses a later one's records with
+`RECORD_VERSION_UNSUPPORTED`, so upgrade readers before writers. There is no migration or
+rollback. See
+[storage, "Compatibility across releases"](https://github.com/ExpediaGroup/roke/blob/main/docs/storage.md#compatibility-across-releases).
 
 ### SQLite and slot images
 

@@ -74,6 +74,8 @@ review checks the change against the axioms as much as against the tests.
 - **`CHANGELOG.md`**, under Unreleased, for any change to behavior or to a public contract.
 - **`DESIGN_LOG.md`**, for a directional choice that rules out a design someone could reasonably
   propose: a new seam, invariant or boundary, or a lever deliberately not taken.
+- **A version bump carries its release sample**: `bun scripts/session-sample.ts`, committed with
+  the bump (`docs/storage.md`, "Compatibility across releases").
 - **Docs that agree with the code.** Grep both READMEs, `packages/roke/AGENTS.md`,
   `ARCHITECTURE.md` and `docs/` for the old name or behavior. A document that disagrees with the
   code is a bug (axiom 6).

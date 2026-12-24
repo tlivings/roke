@@ -18,6 +18,7 @@ import { z } from 'zod';
 import { CoreErrors } from '../errors.js';
 import type { TurnResult, Answer, PauseMetadata, RecordedAction, RecordedDecision, RunMetadata, Summary, Usage } from '../types/index.js';
 
+/** The `v` on every record. When it rises: docs/storage.md, "Compatibility across releases". */
 export const SESSION_RECORD_VERSION = 1;
 
 /**
@@ -752,6 +753,24 @@ function isUnsupportedVersion(version: unknown): version is number {
   return typeof version === 'number' && Number.isInteger(version) && version > 0 && version !== SESSION_RECORD_VERSION;
 }
 
+// Only unknown keys, on a record whose version this kernel reads: a newer release at the same
+// version wrote it, and the remedy is the one for another version, not the one for a broken row.
+function unknownKeysOf(issues: readonly z.core.$ZodIssue[]): string[] | undefined {
+  const keys: string[] = [];
+
+  for (const issue of issues) {
+    if (issue.code !== 'unrecognized_keys') {
+      return undefined;
+    }
+
+    for (const key of issue.keys) {
+      keys.push([...issue.path, key].join('.'));
+    }
+  }
+
+  return keys;
+}
+
 /** The depth cap and `__proto__` rule are enforced once at write by `prepareRecord`, not re-walked here. */
 export function parseSessionRecord(input: unknown): SessionRecord {
   const version = (input as { v?: unknown } | null)?.v;
@@ -768,6 +787,15 @@ export function parseSessionRecord(input: unknown): SessionRecord {
   const parsed = sessionRecordSchema.safeParse(input);
 
   if (!parsed.success) {
+    const unknownKeys = unknownKeysOf(parsed.error.issues);
+
+    if (unknownKeys !== undefined) {
+      throw CoreErrors.RECORD_VERSION_UNSUPPORTED.create(
+        `Session record at version ${SESSION_RECORD_VERSION} holds ${unknownKeys.map((key) => `"${key}"`).join(', ')}, which this kernel does not define: a newer Roke release wrote it. Read the session with that release or a newer one; upgrade readers before writers`,
+        { found: SESSION_RECORD_VERSION, supported: SESSION_RECORD_VERSION, unknownKeys },
+      );
+    }
+
     throw CoreErrors.VALIDATION_FAILED.create(
       `Invalid session record: ${z.prettifyError(parsed.error)}`,
       { issues: parsed.error.issues },

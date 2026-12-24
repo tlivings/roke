@@ -424,7 +424,9 @@ Each slot file has:
 - `entry_text`: an FTS5 index over the text a model gave each entry, with the entry's id, seq and
   kind, and `text_rows`, the map from an entry to its index rows that a compaction retires them by.
 - `changes`: the change feed, one row per committed write operation keyed by the head it produced.
-- `meta`: schema version, slot count, slot epoch, and image head.
+- `meta`: integer facts about the slot by key: `epoch`, `head`, `slots`, `lineage`,
+  `tombstones_purged_through`, and the restore pointers (`restored_from`, `restored_at`). The
+  schema version is the file's `PRAGMA user_version`.
 
 Rows for different sessions share tables but are keyed by session id. Reading one conversation
 does not fold every conversation in its slot.
