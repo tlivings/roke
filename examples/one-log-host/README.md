@@ -41,17 +41,19 @@ three lookups). Every row prints its target and `ok` or `MISS`.
 
 ### Baseline
 
-The numbers to compare a change against. `bun run bench` at `SCALE=1`, 5 runs, Apple M2 Pro,
+The numbers to compare a change against. `bun run bench` at `SCALE=1`, 4 runs, Apple M2 Pro,
 Bun 1.4.2; medians with min–max. Flush times await the commit (they timed only its synchronous
-part before this date, so older flush figures below do not compare).
+part before this date, so older flush figures below do not compare). Commits the kernel acknowledges
+are fsynced; with `synchronous=NORMAL` in their place the same machine measured send → admitted at 15 ms
+and the write path's flush p50 at 0.51 ms.
 
 | metric | write path (3) | fairness (4) |
 |---|---|---|
-| create + first turn, per session | 1.4 ms (1.3–1.4) | |
-| send → admitted p50, 100 concurrent | 17.7 ms (17.0–20.9) | 20.0 ms (17.2–25.3) |
-| turn-end save p50 / p99 | 1.01 ms (0.87–1.23) / 3.11 ms | 0.68 ms / 3.18 ms |
-| flush p50 / p99 (12 per turn) | 453 µs (407–506) / 1.70 ms | 248 µs / 1.35 ms |
-| max RSS (`/usr/bin/time -l`) | 754 MB (752–776) | |
+| create + first turn, per session | 1.2 ms (1.2–1.2) | |
+| send → admitted p50, 100 concurrent | 21.8 ms (20.2–22.3) | 23.2 ms (22.5–24.0) |
+| turn-end save p50 / p99 | 1.40 ms (1.37–1.52) / 2.50 ms | 1.27 ms / 2.56 ms |
+| flush p50 / p99 (12 per turn) | 638 µs (607–663) / 1.26 ms | 245 µs / 1.11 ms |
+| max RSS (`/usr/bin/time -l`) | 739 MB (675–744) | |
 
 How to measure: fresh process per run, interleaved pairs (A, B, A, B), at least three pairs,
 nothing else running.
