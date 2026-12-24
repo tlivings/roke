@@ -24,7 +24,7 @@ differ in how.
 | How does a request reach its owner? | a session id that names its slot; `SessionLog.ownerOf` | the gateway and router, and forwarding |
 | What can a failure cost? | the commit policy; slot images; recovery by fold | the image cadence, replicated blob storage, the store's replication |
 | Who is the caller? | `ownerOf`, and nothing else | authentication and authorization, before `send`, `subscribe`, `stop`, `fork` and `delete` |
-| How does a client reconnect? | an in-process replay ring per session (the latest turn's events, capped), `subscribe({ after })`, and `ring reset` | sending the client back to the owner, or reloading durable state |
+| How does a client reconnect? | an in-process replay ring per session (the latest turn's events, capped), `subscribe(sessionId, { after: { numbering, seq } })`, and `ring reset` | sending the client back to the owner, or reloading durable state |
 | Who restarts interrupted work? | `host.recover()`, attempt records, `maxAttempts` | calling it at boot, and on a cadence over a shared store |
 | How does a process stop? | `host.close()` drains and images | readiness, removing traffic first, a grace period longer than the drain |
 
@@ -173,7 +173,7 @@ What you build:
 | worker process crash | restart on its volume; its slots fold from the WAL | restart it, `recover({ slots })` |
 | worker node or volume loss | its slots are restored from images on the new owner, losing what trailed the last image | move the leases, then restore, then route |
 | a routing mistake | the second handle is fenced: its turns fail `SESSION_FENCED` (`details.scope: 'slot'`) and its image attempts `SLOT_FENCED` | refresh the table; stop routing the slot to the loser |
-| a client reconnect to another worker | no replay: the ring is in-process, so a `subscribe` with `after` gets `ring reset`, unless the cursor falls inside that worker's own ring, which replays its events with no notice | route the subscriber to the owner, or reload durable state |
+| a client reconnect to another worker | no replay: the ring is in-process and a cursor names the host that issued it, so a `subscribe` with another worker's `after` always gets `ring reset` | route the subscriber to the owner, or reload durable state |
 
 Reference: `examples/scale-out`, the routed SQLite deployment (nodes, a lease service, a router
 and a slot move under load), and the `README` there for measured behavior.
@@ -209,11 +209,9 @@ What changes from a local store:
   halts it, so the turn on another worker is fenced at its next commit. Over a lease the halt is
   refused `SESSION_BUSY` while the turn's lease is held, so `stop` resolves `not-durable` and the
   cancel lands only when it is retried after the lease lapses or the turn releases it.
-- **The replay ring is in-process.** A client that reconnects to a different worker gets
-  `ring reset` when that worker cannot replay from its cursor: its channel for the session has
-  not reached the cursor, or its ring starts past it. Sequences are per process, so a cursor that
-  falls inside that worker's own ring replays that worker's events with no notice: the kernel
-  cannot tell a cursor it issued from one it did not. Sticky routing to the worker that holds the
+- **The replay ring is in-process.** A cursor is `{ numbering, seq }` and a numbering belongs
+  to one host, so a client that reconnects to a different worker, or to the same one after a
+  restart, always gets `ring reset` and no replay. Sticky routing to the worker that holds the
   turn, or reloading durable state, is yours; fan-out or replay across workers belongs to your
   transport.
 - **No images and no change feed.** Both are `sqliteStore`'s, not the contract's. The store's own
@@ -249,8 +247,9 @@ state of its own.
    the settled one.
 4. The transport projects `Turn.events` to SSE or WebSocket frames.
 5. The loop commits records at its safety boundaries.
-6. A reconnect uses `host.subscribe(sessionId, { after: seq })`, and reads the turn's root from
-   each event's `rootExecutionId` rather than from a start it missed.
+6. A reconnect uses `host.subscribe(sessionId, { after: { numbering, seq } })` (the last event's
+   own pair), and reads the turn's root from each event's `rootExecutionId` rather than from a
+   start it missed.
 7. A `ring reset` tells the client that replay is unavailable and durable conversation state
    should be loaded again.
 

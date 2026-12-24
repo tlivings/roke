@@ -19,12 +19,23 @@ import type { EventBuilders, ExecutionProgressEvent, ProducerRef, RequestNotice,
 import { eventsFor, isTerminalEvent } from '../core/index.js';
 
 /**
- * `rootExecutionId` is the root execution of the turn whose stream carried the event; absent on
+ * Where a subscriber is in a session's events: `seq` in the `numbering` that issued it. Every
+ * `HostEvent` is one, so `subscribe(sessionId, { after: lastEvent })` resumes after that event.
+ * A numbering belongs to one host: another worker's cursor, or one from before a restart, gets
+ * `ring reset` whatever its `seq`.
+ */
+export interface HostCursor {
+  readonly numbering: string;
+  readonly seq: number;
+}
+
+/**
+ * `numbering` names the host whose sequence `seq` belongs to. `rootExecutionId` is the root execution of the turn whose stream carried the event; absent on
  * host-scope notices and on events ahead of the turn's first turn event. A subscriber that joins
  * mid-turn has missed the root's start, and tells the root's own model events from a delegate's by
  * it (`createTurnAnswer(event.rootExecutionId)`).
  */
-export type HostEvent = RuntimeEvent & { sessionId: string; seq: number; rootExecutionId?: string };
+export type HostEvent = RuntimeEvent & { sessionId: string; numbering: string; seq: number; rootExecutionId?: string };
 
 export const HOST_REF: ProducerRef = { id: 'host', kind: 'host', name: 'host' };
 
@@ -41,8 +52,13 @@ export function requestNotice(build: EventBuilders, notice: RequestNoticeBody): 
 export type StreamNoticeDetails = {
   /** The listener's queue was full: `dropped` events up to this notice's `seq` never reached it. */
   'events dropped': { readonly dropped: number };
-  /** The ring cannot replay from the cursor `after`: nothing before `from` is replayed. */
-  'ring reset': { readonly from: number; readonly after: number };
+  /**
+   * The ring cannot replay from the cursor `after`: another numbering issued it (`after.numbering`
+   * is not this notice's `numbering`), or this one's ring does not reach it. Nothing before `from`
+   * is replayed; reload durable state. An `after` that is not a cursor is reported as
+   * `{ numbering: '', seq: 0 }`.
+   */
+  'ring reset': { readonly from: number; readonly after: HostCursor };
   /** The listener stayed full past the room it keeps for turn starts and ends and is detached: the `queued` events ahead of this notice still arrive, then the stream ends. */
   'subscription dropped': { readonly queued: number };
   /** The only event before the stream ends: the channel is full at `listeners`, or the log does not hold the session or its read failed with `code`. */
@@ -92,6 +108,8 @@ const RESERVED_PAST_CAP = 128;
 const MAX_LISTENERS = 256;
 // A lagging listener's consumed prefix is spliced away once it is this long and at least half the queue.
 const COMPACT_AFTER = 256;
+// No host issues the empty numbering.
+const NO_CURSOR: HostCursor = { numbering: '', seq: 0 };
 
 export interface Listener {
   /** Its `return()` detaches at once, before the first pull and while a pull waits. */
@@ -114,11 +132,27 @@ function reserved(event: RuntimeEvent): boolean {
   return topLevel && (event.type === 'execution.started' || isTerminalEvent(event));
 }
 
-function notice(sessionId: string, seq: number, executionId: string, body: StreamNoticeBody): HostEvent {
-  return { ...eventsFor(executionId, HOST_REF).progress(body.message, body.details), sessionId, seq };
+function notice(sessionId: string, numbering: string, seq: number, executionId: string, body: StreamNoticeBody): HostEvent {
+  return { ...eventsFor(executionId, HOST_REF).progress(body.message, body.details), sessionId, numbering, seq };
 }
 
-export function createListener(sessionId: string, executionId: string, replay: HostEvent[], onDetach: () => void): Listener {
+// A fresh pair, so a notice never holds an event passed as the cursor. A value that is not a cursor
+// (a bare number from JavaScript) becomes one no numbering issued.
+function cursorOf(after: unknown): HostCursor {
+  if (typeof after !== 'object' || after === null) {
+    return NO_CURSOR;
+  }
+
+  const { numbering, seq } = after as Partial<HostCursor>;
+
+  if (typeof numbering !== 'string' || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+    return NO_CURSOR;
+  }
+
+  return { numbering, seq };
+}
+
+export function createListener(sessionId: string, numbering: string, executionId: string, replay: HostEvent[], onDetach: () => void): Listener {
   // Callers hand over a fresh array (or `[]`), so reuse it directly as the backing queue.
   const queue: (HostEvent | undefined)[] = replay.length > 0 ? replay : [];
   let head = 0;
@@ -176,7 +210,7 @@ export function createListener(sessionId: string, executionId: string, replay: H
       return;
     }
 
-    queue.push(notice(sessionId, gap.throughSeq, executionId, { message: 'events dropped', details: { dropped: gap.count } }));
+    queue.push(notice(sessionId, numbering, gap.throughSeq, executionId, { message: 'events dropped', details: { dropped: gap.count } }));
     gap = undefined;
   }
 
@@ -200,7 +234,7 @@ export function createListener(sessionId: string, executionId: string, replay: H
 
   function drop(event: HostEvent): void {
     flushNotice();
-    queue.push(notice(sessionId, event.seq, executionId, { message: 'subscription dropped', details: { queued: queuedCount() } }));
+    queue.push(notice(sessionId, numbering, event.seq, executionId, { message: 'subscription dropped', details: { queued: queuedCount() } }));
     closed = true;
     detach();
     signal();
@@ -280,8 +314,8 @@ export function createListener(sessionId: string, executionId: string, replay: H
 }
 
 /** Attached to no channel: it yields the one `subscription refused` notice and ends. */
-export function refusedListener(sessionId: string, executionId: string, seq: number, details: StreamNoticeDetails['subscription refused']): Listener {
-  const refused = createListener(sessionId, executionId, [notice(sessionId, seq, executionId, { message: 'subscription refused', details })], function () { });
+export function refusedListener(sessionId: string, numbering: string, executionId: string, seq: number, details: StreamNoticeDetails['subscription refused']): Listener {
+  const refused = createListener(sessionId, numbering, executionId, [notice(sessionId, numbering, seq, executionId, { message: 'subscription refused', details })], function () { });
   refused.close();
 
   return refused;
@@ -299,14 +333,14 @@ export interface Channel {
   /** Forgets the previous turn's events; seq keeps counting. */
   beginTurn(): void;
   resizeReplay(capacity: number): void;
-  listen(after: number | undefined, onDetach: () => void): Listener;
+  listen(after: HostCursor | undefined, onDetach: () => void): Listener;
   attach(listener: Listener): void;
   detach(listener: Listener): void;
   closeAll(): void;
 }
 
-/** The first event is `base + 1`: a channel recreated above every sequence issued before it puts an old cursor below its start. */
-export function createChannel(sessionId: string, executionId: string, base = 0, capacity = DEFAULT_REPLAY_EVENTS): Channel {
+/** `numbering` names the sequence this channel counts in. The first event is `base + 1`: a channel recreated above every sequence issued before it puts an old cursor below its start. */
+export function createChannel(sessionId: string, numbering: string, executionId: string, base = 0, capacity = DEFAULT_REPLAY_EVENTS): Channel {
   let seq = base;
   // Allocate only for published events, since each session holds its own ring.
   let ring: HostEvent[] = [];
@@ -322,41 +356,47 @@ export function createChannel(sessionId: string, executionId: string, base = 0, 
 
     // The key is always written, `undefined` ahead of the root, so the literal keeps one shape.
     if (event.type === 'execution.partial' && event.details === undefined) {
-      return { type: 'execution.partial', executionId: event.executionId, timestamp: event.timestamp, producer: event.producer, value: event.value, sessionId, seq, rootExecutionId };
+      return { type: 'execution.partial', executionId: event.executionId, timestamp: event.timestamp, producer: event.producer, value: event.value, sessionId, numbering, seq, rootExecutionId };
     }
 
     if (rootExecutionId === undefined) {
-      return { ...event, sessionId, seq };
+      return { ...event, sessionId, numbering, seq };
     }
 
-    return { ...event, sessionId, seq, rootExecutionId };
+    return { ...event, sessionId, numbering, seq, rootExecutionId };
   }
 
-  function canReplayFrom(after: number): boolean {
-    // A cursor this channel never issued: one from before a restart, or from another worker. One from before an eviction sits below the base instead.
-    if (after > seq) {
+  function canReplayFrom(after: HostCursor): boolean {
+    if (after.numbering !== numbering) {
       return false;
     }
 
-    if (after === seq) {
+    // Ahead of this channel under its own numbering: a cursor from another session's channel. One from before an eviction sits below the base instead.
+    if (after.seq > seq) {
+      return false;
+    }
+
+    if (after.seq === seq) {
       return true;
     }
 
     const first = ring[start];
 
-    return first !== undefined && first.seq <= after + 1;
+    return first !== undefined && first.seq <= after.seq + 1;
   }
 
-  function replayFor(after: number | undefined): HostEvent[] {
+  function replayFor(after: HostCursor | undefined): HostEvent[] {
     if (after === undefined) {
       return [];
     }
 
-    if (!canReplayFrom(after)) {
-      return [notice(sessionId, seq, executionId, { message: 'ring reset', details: { from: seq, after } })];
+    const cursor = cursorOf(after);
+
+    if (!canReplayFrom(cursor)) {
+      return [notice(sessionId, numbering, seq, executionId, { message: 'ring reset', details: { from: seq, after: cursor } })];
     }
 
-    if (after === seq) {
+    if (cursor.seq === seq) {
       return [];
     }
 
@@ -369,7 +409,7 @@ export function createChannel(sessionId: string, executionId: string, base = 0, 
       const idx = start + mid;
       const event = ring[idx < n ? idx : idx - n]!;
 
-      if (event.seq <= after) {
+      if (event.seq <= cursor.seq) {
         lo = mid + 1;
       }
       else {
@@ -436,10 +476,10 @@ export function createChannel(sessionId: string, executionId: string, base = 0, 
     },
     listen(after, onDetach) {
       if (listeners.size >= MAX_LISTENERS) {
-        return refusedListener(sessionId, executionId, seq, { reason: 'listener cap', listeners: listeners.size });
+        return refusedListener(sessionId, numbering, executionId, seq, { reason: 'listener cap', listeners: listeners.size });
       }
 
-      const listener: Listener = createListener(sessionId, executionId, replayFor(after), function () {
+      const listener: Listener = createListener(sessionId, numbering, executionId, replayFor(after), function () {
         detach(listener);
         onDetach();
       });

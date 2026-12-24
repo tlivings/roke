@@ -749,12 +749,32 @@ const model = chatModel({
 ### The host
 
 A `Turn` exposes an event stream and the result derived from that stream. Use `subscribe` to
-follow a session across turns. On reconnect, pass `after: seq` to replay later events.
+follow a session across turns. Every event carries `numbering` and `seq`, and that pair is a
+`HostCursor`. On reconnect, pass the last event you processed, or its `{ numbering, seq }`, as
+`after` to replay later events.
 
-The host sends `ring reset` first if your cursor predates the replay buffer or exceeds the
-channel's head. After eviction the same process continues numbering events from its previous high
-point. A new process or another worker starts at 1. If that worker has already reached your old
-cursor, it replays later events without a reset.
+A `numbering` belongs to one host. The host sends `ring reset` first, and replays nothing, when
+another numbering issued your cursor (another worker, or this one before a restart) or when its
+own ring no longer reaches it. After an eviction the same host keeps its numbering and continues
+the sequence. A bare number is not a cursor: it does not compile, and from JavaScript it gets
+`ring reset`.
+
+For a transport that needs one string, such as SSE's `Last-Event-ID`:
+
+```ts
+import type { HostCursor, HostEvent } from '@expediagroup/roke/host';
+
+function toLastEventId(event: HostEvent): string {
+  return `${event.numbering}:${event.seq}`;
+}
+
+// An id this did not write (a bare seq from an older client) yields a cursor no host issued.
+function fromLastEventId(header: string): HostCursor {
+  const at = header.lastIndexOf(':');
+
+  return { numbering: header.slice(0, Math.max(at, 0)), seq: Number(header.slice(at + 1)) };
+}
+```
 
 Each session buffers up to 2,048 events from the latest turn by default. Set
 `policy.maxReplayEvents` at creation or call `host.configure({ maxReplayEvents: 128 })`. Use a
@@ -907,7 +927,7 @@ It narrows host events to `StreamNotice` by message.
 | message | details | when |
 |---|---|---|
 | `events dropped` | `dropped` | the listener's queue was full: that many events up to this notice's `seq` never reached it |
-| `ring reset` | `from, after` | the ring cannot replay from the cursor `after` (see "The host"): nothing before `from` is replayed |
+| `ring reset` | `from`, `after: { numbering, seq }` | the ring cannot replay from the cursor `after`: another numbering issued it, or the ring does not reach it (see "The host"); nothing before `from` is replayed |
 | `subscription dropped` | `queued` | the listener stayed full past the room it keeps for turn starts and ends: it is detached, the `queued` events ahead of the notice still arrive, and the stream ends |
 | `subscription refused` | `reason: 'listener cap', listeners` / `reason: 'session unreadable', code` | the stream's only event: the channel is full, or the session is missing or unreadable |
 

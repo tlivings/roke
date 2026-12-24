@@ -22,6 +22,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is refused with `RECORD_VERSION_UNSUPPORTED` and `details.unknownKeys`, not `VALIDATION_FAILED`:
   a newer release wrote it. Releases 0.1.0 to 0.1.2 still report it as `VALIDATION_FAILED`.
 
+### Changed
+
+- **Breaking:** a reconnect cursor names the host that issued it. Every `HostEvent` carries
+  `numbering` beside `seq`, `host.subscribe`'s `after` takes a `HostCursor`
+  (`{ numbering, seq }`, or the last event itself) and no longer a number, and `ring reset`'s
+  `details.after` is that pair. A cursor from another worker or from before a restart now always
+  gets `ring reset`; it used to replay the other worker's events with no notice when its number
+  fell inside that worker's ring. Migrate `{ after: seq }` to `{ after: lastEvent }`.
+
 ### Fixed
 
 - If a reducer returns state that cannot be recorded, the turn fails with the known action

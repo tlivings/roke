@@ -28,6 +28,8 @@ import type { Decision, Model, Usage } from '../core/index.js';
 import { asModel, createExecutable, stateless } from '../runtime/index.js';
 import { openHarness } from '../harness/index.js';
 import type { Harness } from '../harness/index.js';
+import { isStreamNotice } from './channel.js';
+import type { HostEvent } from './channel.js';
 import { createHost } from './host.js';
 import type { Host, HostPolicy, HostStore } from './host.js';
 
@@ -123,6 +125,21 @@ async function until(condition: () => boolean | Promise<boolean>): Promise<void>
   }
 }
 
+/** The first event of a subscription, which is left once `during` settles. */
+async function firstOf(events: AsyncIterable<HostEvent>, during?: () => Promise<unknown>): Promise<HostEvent> {
+  const iterator = events[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await during?.();
+  const { value, done } = await first;
+  await iterator.return?.();
+
+  if (done) {
+    throw new Error('the subscription ended with no event');
+  }
+
+  return value;
+}
+
 // A second harness over a store must not close it under the first, as a process that dies leaves it
 // open: one harness per case closes the store, and every other gets this view of it.
 function withoutClose(store: HostStore): HostStore {
@@ -206,6 +223,29 @@ export function hostConformance(runner: ConformanceRunner, name: string, open: S
       finally {
         await a.host.close();
         await b.host.close();
+      }
+    });
+
+    it('a cursor from another host over the same store gets `ring reset`, though its seq is inside this host\'s ring', async () => {
+      const store = await open();
+      const a = await serve(store, scripted().model);
+      const b = await serve(withoutClose(store), scripted().model);
+
+      try {
+        const id = await a.host.create({ ownerId: USER });
+        const fromA = await firstOf(a.host.subscribe(id), () => a.host.send(id, { input: 'one' }).result);
+        assert.equal((await b.host.send(id, { input: 'two' }).result).outcome, 'success');
+
+        const after = { numbering: fromA.numbering, seq: 1 };
+        const reset = await firstOf(b.host.subscribe(id, { after }));
+
+        assert.ok(isStreamNotice(reset) && reset.message === 'ring reset');
+        assert.deepEqual(reset.details.after, after);
+        assert.notEqual(reset.numbering, fromA.numbering);
+      }
+      finally {
+        await b.host.close();
+        await a.host.close();
       }
     });
 

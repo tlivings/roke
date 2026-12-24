@@ -1383,10 +1383,13 @@ because the state is in the log. `send` returns the events and the result folded
 turn ends as one start and one terminal and a failed result whatever went wrong, and a throw after
 the terminal is a progress event. Listeners are bounded and never stall the turn; the replay ring is
 for a reconnecting client. `maxReplayEvents` bounds the latest turn's retained events per session
-and can disable replay without affecting live delivery. A channel recreated after an eviction continues the host's
-sequence on this process, so a cursor from before it sits below the new channel's first event and
-resets. Host signals are events on the session's channel. What a subscriber missed, and why its
-stream ended or never began, are typed host notices (`StreamNotice`, `isStreamNotice`):
+and can disable replay without affecting live delivery. Every event carries the
+`numbering` that issued its `seq`, one per host, and a cursor is that pair (`HostCursor`): one from
+another numbering, another worker's or one from before a restart, resets whatever its `seq`. A
+channel recreated after an eviction continues the host's sequence under the same numbering, so a
+cursor from before it sits below the new channel's first event and resets. Host
+signals are events on the session's channel. What a subscriber missed, and why its stream ended or
+never began, are typed host notices (`StreamNotice`, `isStreamNotice`):
 `events dropped`, `ring reset`, `subscription dropped`, `subscription refused`. Every event of a
 turn names the turn's root execution (`rootExecutionId`) and a host-scope notice names none, so a
 subscriber that resumes mid-turn, past the root's start, tells the root's answer from a delegate's
@@ -1408,7 +1411,8 @@ independently of the number of turns the host can run.
 path to handle and a subscriber sees one lifecycle shape for every turn. A committed turn's
 settlement is written in its commit, so without the commit's own notice the normal path said
 nothing a one-stream subscriber could tie to a request; each notice comes from the layer that alone
-knows the fact.
+knows the fact. Sequences restart with the process, so a bare number could not say whose it was:
+another worker's cursor inside this worker's ring replayed this worker's events and said nothing.
 
 **Rejected.** An actor as a loop with a restart: a restart is the next `send`. Refusing a send after
 a stop: the rule is one turn at a time per session, and the client has the stop's result. A silent
@@ -1417,9 +1421,16 @@ like nothing was missed. Serializing every event to enforce a byte cap would inv
 getters or `toJSON` during delivery, and serialized size cannot measure shared heap objects.
 An event type of its own for a gap: `execution.progress` with a typed
 message already carries it (axiom 9), as it does a request notice. Stream notices in
-`RequestNoticeDetails`: delivery facts the host alone produces, with no request rule. A per-channel
-token on the cursor, so a cursor from before a restart or from another worker resets too: deferred
-until a consumer reconnects across workers or restarts and needs it. A client-side check of the
+`RequestNoticeDetails`: delivery facts the host alone produces, with no request rule. A numbering
+per channel rather than per host: an eviction would reset a cursor the sequence already places. The
+cursor as one encoded string: the host would parse it, and a stale client's bare number would still
+be a well-typed cursor; a transport joins the pair for its own header. A cursor string built on each
+event: an allocation per delta, where the numbering is one shared reference. A bare number still
+read as this host's cursor: the silent replay. A getter for the host's numbering instead of a field
+on the event: a transport would pair this worker's numbering with a client's seq from another. A
+random sequence base per host instead of a field: a reset that holds only probably. A `reason` on
+`ring reset`: the notice's `numbering` beside `details.after.numbering` says which. The host's
+execution id as the numbering: a cursor would promise something about execution ids. A client-side check of the
 first replayed event: not a documented contract, and every client would have to know it. Awaiting an
 abandoned source's `return()`: it queues behind the parked pull and holds the close bound hostage. A
 separate package: the pipeline's result fold exported for one consumer. Fan-out or replay across

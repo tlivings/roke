@@ -24,7 +24,7 @@ import type { Harness, HarnessClosed } from '../harness/index.js';
 import type { RecordStore } from '../core/index.js';
 import type { AdmitResult, BlobsBound, SlotEvent, SlotImageResult } from '../session/index.js';
 import { createChannel, createListener, DEFAULT_REPLAY_EVENTS, HOST_REF, refusedListener, requestNotice } from './channel.js';
-import type { Channel, HostEvent, Listener, RequestNoticeBody } from './channel.js';
+import type { Channel, HostCursor, HostEvent, Listener, RequestNoticeBody } from './channel.js';
 import { ephemeralOf, rejectTurn, requestInputOf, runTurn, settledTurn } from './turn.js';
 import type { ReplayNotice, TurnInput, AdmittedRequest } from './turn.js';
 
@@ -93,12 +93,17 @@ interface HostCommon<S extends HostStore> {
   /** A session the log does not hold is refused `SESSION_NOT_FOUND`, writing nothing. */
   send(sessionId: string, input: TurnInput): Turn;
   /**
+   * `after` is the last event the subscriber processed, or its `{ numbering, seq }`: later events the
+   * ring holds are replayed, then live ones follow. A cursor this host's numbering did not issue
+   * (another worker's, one from before a restart, a bare number passed from JavaScript) or one the
+   * ring no longer reaches gets one `ring reset` first and nothing replayed.
+   *
    * A session the log does not hold gets one `subscription refused` notice (`details.reason`
-   * `session unreadable`, `details.code` `SESSION_NOT_FOUND`, `seq` 0) and no event, as `send`
-   * refuses it; a read of the session that fails is the same notice with the read's error code. It
-   * never throws.
+   * `session unreadable`, `details.code` `SESSION_NOT_FOUND`, `seq` 0 under this host's `numbering`)
+   * and no event, as `send` refuses it; a read of the session that fails is the same notice with the
+   * read's error code. It never throws.
    */
-  subscribe(sessionId: string, options?: { after?: number }): AsyncIterable<HostEvent>;
+  subscribe(sessionId: string, options?: { after?: HostCursor }): AsyncIterable<HostEvent>;
   /**
    * Writes a `halt` covering every request admitted before it, aborts the in-flight turn, and resolves;
    * the requests queued behind it settle `CANCELLED` without running. `stop` always halts this process
@@ -431,6 +436,8 @@ export function createHost<S extends HostStore>(options: CreateHostOptions<S>): 
   const channels = new Map<string, Channel>();
   // The highest head of any channel deleted: a recreated channel counts on from it, so a cursor from before the eviction resets.
   let seqBase = 0;
+  // One per host, since every channel's sequence is: a cursor from another worker or from before a restart names another. Not `hostExecutionId`, so a cursor promises nothing about execution ids.
+  const numbering = crypto.randomUUID();
   interface PermitWaiter {
     grant(): void;
     cancel(): void;
@@ -452,7 +459,7 @@ export function createHost<S extends HostStore>(options: CreateHostOptions<S>): 
     let channel = channels.get(sessionId);
 
     if (!channel) {
-      channel = createChannel(sessionId, hostExecutionId, seqBase, policy.maxReplayEvents);
+      channel = createChannel(sessionId, numbering, hostExecutionId, seqBase, policy.maxReplayEvents);
       channels.set(sessionId, channel);
     }
 
@@ -980,7 +987,7 @@ export function createHost<S extends HostStore>(options: CreateHostOptions<S>): 
 
       await events.return?.();
 
-      return refusedListener(sessionId, hostExecutionId, 0, { reason: 'session unreadable', code }).events;
+      return refusedListener(sessionId, numbering, hostExecutionId, 0, { reason: 'session unreadable', code }).events;
     }
 
     const wrapper: AsyncIterableIterator<HostEvent> = {
@@ -1354,7 +1361,7 @@ export function createHost<S extends HostStore>(options: CreateHostOptions<S>): 
   }
 
   function send(sessionId: string, input: TurnInput): Turn {
-    const listener: Listener = createListener(sessionId, hostExecutionId, [], function () { channels.get(sessionId)?.detach(listener); });
+    const listener: Listener = createListener(sessionId, numbering, hostExecutionId, [], function () { channels.get(sessionId)?.detach(listener); });
     const requestId = input.requestId ?? crypto.randomUUID();
 
     if (closed) {

@@ -210,9 +210,12 @@ One worker handles many sessions. The `Host` owns a lightweight actor for each r
 a promise-chain mailbox tail, activity and queue metadata, and the controller for its in-flight
 turn. A channel beside the actor fans events to the turn and subscribers and retains a bounded
 replay ring. `maxReplayEvents` bounds the latest turn's retained events per channel. A resize
-keeps the newest events that fit and leaves live listener queues alone. The channel stamps each event with the session id, its sequence and, on a turn's events, the
-turn's root execution (`rootExecutionId`), so a subscriber that joins mid-turn tells the root's own
-events from a delegate's without having seen the root's start; a host-scope notice has none.
+keeps the newest events that fit and leaves live listener queues alone. The channel stamps each
+event with the session id, the host's `numbering`, its sequence in that numbering and, on a turn's
+events, the turn's root execution (`rootExecutionId`), so a subscriber that joins mid-turn tells
+the root's own events from a delegate's without having seen the root's start; a host-scope notice
+has none. A reconnect cursor is the `numbering` and `seq` pair (`HostCursor`); one from another
+numbering resets.
 
 Actors are caches around durable state. Evicting one loses no committed session data. The next
 send recreates the actor and hydrates the session from its slot. The mailbox is a projection too:

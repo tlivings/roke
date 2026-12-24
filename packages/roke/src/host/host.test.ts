@@ -25,7 +25,7 @@ import { collect } from '../runtime/stream/stream.fixtures.js';
 import { drain, gate, userTexts, messagesIn, writeInterruptedTurn, chatProcess, onTurnSave, toolResultsIn, until, untilStreaming } from '../loop/test-helpers.fixtures.js';
 import { createHost } from './host.js';
 import type { CreateHostOptions, Host, HostPolicy, HostStore, Turn } from './host.js';
-import type { HostEvent } from './channel.js';
+import type { HostCursor, HostEvent } from './channel.js';
 import { foldRequestView, seedRequestView } from './request-status.js';
 import type { RequestStatus, RequestView, RequestViewChange } from './request-status.js';
 
@@ -428,8 +428,8 @@ describe('host mailbox', () => {
     const events = await collect(host.send(id, { input: 'hello' }).events);
     const head = events.at(-1)!.seq;
 
-    async function firstAfter(after: number) {
-      const iterator = host.subscribe(id, { after })[Symbol.asyncIterator]();
+    async function firstAfter(seq: number) {
+      const iterator = host.subscribe(id, { after: { numbering: events[0]!.numbering, seq } })[Symbol.asyncIterator]();
       const first = await iterator.next();
       await iterator.return?.();
 
@@ -457,7 +457,7 @@ describe('host mailbox', () => {
 
     const seen: HostEvent[] = [];
     const subscription = (async function () {
-      for await (const event of host.subscribe(id, { after: cutoff })) {
+      for await (const event of host.subscribe(id, { after: { numbering: first[0]!.numbering, seq: cutoff } })) {
         seen.push(event);
 
         if (terminals(seen).length === 2) {
@@ -723,13 +723,14 @@ describe('host mailbox', () => {
     const { host } = await setup(model, { idleMs: 30 });
     const id = await host.create({ ownerId: 'u' });
     const first = await collect(host.send(id, { input: 'one' }).events);
-    const lastSeq = first.at(-1)!.seq;
+    const last = first.at(-1)!;
+    const lastSeq = last.seq;
     await sleep(80);
     expect(host.stats().resident).toBe(0);
 
     const seen: HostEvent[] = [];
     const subscription = (async function () {
-      for await (const event of host.subscribe(id, { after: lastSeq })) {
+      for await (const event of host.subscribe(id, { after: last })) {
         seen.push(event);
 
         if (terminals(seen).length === 1) {
@@ -742,13 +743,13 @@ describe('host mailbox', () => {
     await subscription;
 
     // The recreated channel counts on from the old one's head, the `actor evicted` notice one past the turn's last event.
-    expect(seen[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', details: { from: lastSeq + 1, after: lastSeq } });
+    expect(seen[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', details: { from: lastSeq + 1, after: { numbering: last.numbering, seq: lastSeq } } });
     expect(seen.filter(function (event) { return event.type === 'execution.progress' && event.message === 'ring reset'; })).toHaveLength(1);
     expect(seen[1]!.seq).toBe(lastSeq + 2);
     await host.close();
   });
 
-  test('subscribing mid-turn with an `after` ahead of a recreated channel\'s head, as one from a restart or another worker is, gets one `ring reset` before live events', async () => {
+  test('subscribing mid-turn with an `after` ahead of a recreated channel\'s head gets one `ring reset` before live events', async () => {
     const held = gate();
     let holding = false;
     const hold = createExecutable({
@@ -775,8 +776,8 @@ describe('host mailbox', () => {
     await sleep(80);
     expect(host.stats().resident).toBe(0);
 
-    // A cursor from this process sits below the recreated channel's base; one this host never issued can sit above its head.
-    const ahead = lastSeq + 1000;
+    // A cursor from before the eviction sits below the recreated channel's base; one from another session's channel can sit above its head.
+    const ahead = { numbering: first[0]!.numbering, seq: lastSeq + 1000 };
     const second = host.send(id, { input: 'two' });
     const opening = await second.events[Symbol.asyncIterator]().next();
     expect(opening.value).toMatchObject({ seq: lastSeq + 2 });
@@ -799,7 +800,7 @@ describe('host mailbox', () => {
 
     expect(seen[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', details: { after: ahead } });
     const from = Number((seen[0] as Extract<HostEvent, { type: 'execution.progress' }>).details?.from);
-    expect(from).toBeLessThan(ahead);
+    expect(from).toBeLessThan(ahead.seq);
     expect(seen.filter(function (event) { return event.type === 'execution.progress' && event.message === 'ring reset'; })).toHaveLength(1);
     expect(seen[1]!.seq).toBe(from + 1);
     await host.close();
@@ -852,7 +853,7 @@ describe('host mailbox', () => {
   }
 
   /** Subscribes with `after` and collects through one turn's end. */
-  function subscribeThroughTurn(host: Host, sessionId: string, after: number): { seen: HostEvent[]; done: Promise<void> } {
+  function subscribeThroughTurn(host: Host, sessionId: string, after: HostCursor): { seen: HostEvent[]; done: Promise<void> } {
     const seen: HostEvent[] = [];
     const done = (async function () {
       for await (const event of host.subscribe(sessionId, { after })) {
@@ -879,7 +880,7 @@ describe('host mailbox', () => {
     const sent = await collect(turn.events);
     const started = sent.find(function (event) { return event.type === 'execution.progress' && event.message === 'request started'; });
     const rootId = started?.type === 'execution.progress' ? started.details?.executionId : undefined;
-    const after = sent.find(function (event) { return event.type === 'execution.completed' && event.producer.name === 'lookup'; })!.seq;
+    const after = sent.find(function (event) { return event.type === 'execution.completed' && event.producer.name === 'lookup'; })!;
 
     const resumed: HostEvent[] = [];
 
@@ -916,7 +917,8 @@ describe('host mailbox', () => {
     const { host } = await setup(model, { idleMs: 30 }, { executables: tools });
     const id = await host.create({ ownerId: 'u' });
     const first = await collect(host.send(id, { input: 'one' }).events);
-    const lastSeq = first.at(-1)!.seq;
+    const last = first.at(-1)!;
+    const lastSeq = last.seq;
     await sleep(80);
     expect(host.stats().resident).toBe(0);
 
@@ -924,7 +926,7 @@ describe('host mailbox', () => {
     const turnTwo = collect(second.events);
     await until(isHolding);
 
-    const subscriber = subscribeThroughTurn(host, id, lastSeq);
+    const subscriber = subscribeThroughTurn(host, id, last);
     held.open();
     await second.result;
     await subscriber.done;
@@ -932,7 +934,7 @@ describe('host mailbox', () => {
 
     // Turn two had passed the old cursor before the subscribe: a count that restarted would replay its tail as if it followed turn one.
     expect(turnTwoEvents.filter(function (event) { return event.producer.name === 'hold' && event.type === 'execution.started'; })[0]!.seq).toBeGreaterThan(lastSeq);
-    expect(subscriber.seen[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', details: { after: lastSeq } });
+    expect(subscriber.seen[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', details: { after: { numbering: last.numbering, seq: lastSeq } } });
     expect(subscriber.seen.filter(isRingReset)).toHaveLength(1);
     await host.close();
   });
@@ -953,25 +955,27 @@ describe('host mailbox', () => {
     })();
     const first = await collect(host.send(id, { input: 'one' }).events);
     await watching;
-    const evictedSeq = watched.at(-1)!.seq;
-    const insideOld = first[1]!.seq;
+    const evicted = watched.at(-1)!;
+    const insideOld = first[1]!;
     expect(host.stats().resident).toBe(0);
 
     const second = host.send(id, { input: 'two' });
     const turnTwo = collect(second.events);
     await until(isHolding);
 
-    const caughtUp = subscribeThroughTurn(host, id, evictedSeq);
+    const caughtUp = subscribeThroughTurn(host, id, evicted);
     const behind = subscribeThroughTurn(host, id, insideOld);
     held.open();
     await second.result;
     await Promise.all([caughtUp.done, behind.done]);
-    const turnTwoSeqs = (await turnTwo).map(function (event) { return event.seq; });
+    const turnTwoEvents = await turnTwo;
+    const turnTwoSeqs = turnTwoEvents.map(function (event) { return event.seq; });
 
     expect(caughtUp.seen.filter(isRingReset)).toHaveLength(0);
     expect(caughtUp.seen.map(function (event) { return event.seq; })).toEqual(turnTwoSeqs);
-    expect(turnTwoSeqs[0]).toBe(evictedSeq + 1);
-    expect(behind.seen[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', details: { after: insideOld } });
+    expect(turnTwoSeqs[0]).toBe(evicted.seq + 1);
+    expect(new Set([...first, ...watched, ...turnTwoEvents].map(function (event) { return event.numbering; })).size).toBe(1);
+    expect(behind.seen[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', details: { after: { numbering: insideOld.numbering, seq: insideOld.seq } } });
     expect(behind.seen.filter(isRingReset)).toHaveLength(1);
     await host.close();
   });
@@ -2916,7 +2920,7 @@ describe('host inbox', () => {
 
 describe('request notices on the session channel', () => {
   /** The session's channel from now until `done` says the events seen so far are enough. */
-  function follow(host: Host, sessionId: string, done: (seen: readonly HostEvent[]) => boolean, after?: number): { seen: HostEvent[]; ended: Promise<void> } {
+  function follow(host: Host, sessionId: string, done: (seen: readonly HostEvent[]) => boolean, after?: HostCursor): { seen: HostEvent[]; ended: Promise<void> } {
     const seen: HostEvent[] = [];
     const ended = (async function () {
       for await (const event of host.subscribe(sessionId, after === undefined ? undefined : { after })) {
@@ -2996,7 +3000,7 @@ describe('request notices on the session channel', () => {
     await live.ended;
     const admitted = live.seen.find(function (event) { return messageOf(event) === 'request admitted'; })!;
 
-    const reconnected = follow(host, id, function (seen) { return terminals(seen).length === 1; }, admitted.seq);
+    const reconnected = follow(host, id, function (seen) { return terminals(seen).length === 1; }, admitted);
     await until(function () { return reconnected.seen.length > 0; });
     held.open();
     await turn.result;
@@ -3148,12 +3152,12 @@ describe('request status folded from the channel', () => {
     const { host, log } = await setup(model, { idleMs: 30 });
     const id = await host.create({ ownerId: 'u' });
     const first = await collect(host.send(id, { input: 'one' }).events);
-    const lastSeq = first.at(-1)!.seq;
+    const last = first.at(-1)!;
     await sleep(80);
     const view = seedRequestView(await log.requests(id));
     const answers: RequestViewChange[] = [];
     const subscription = (async function () {
-      for await (const event of host.subscribe(id, { after: lastSeq })) {
+      for await (const event of host.subscribe(id, { after: last })) {
         answers.push(foldRequestView(view, event));
 
         if (answers.length === 1) {
@@ -4895,10 +4899,11 @@ describe('host fork', () => {
     expect(await originSeq(log.store, latest)).toBe(secondEnd);
     expect(await originSeq(log.store, earlier)).toBe(firstEnd);
     expect(host.stats().resident).toBe(before + 2);
+    const { numbering } = (await branched)!;
     expect(await branched).toMatchObject({ details: { branch: 'fork', origin: { sessionId: id } } });
 
     for (const [forkId, seq] of [[latest, secondEnd], [earlier, firstEnd]] as const) {
-      const iterator = host.subscribe(forkId, { after: 0 })[Symbol.asyncIterator]();
+      const iterator = host.subscribe(forkId, { after: { numbering, seq: 0 } })[Symbol.asyncIterator]();
       const { value } = await iterator.next();
       await iterator.return?.();
 

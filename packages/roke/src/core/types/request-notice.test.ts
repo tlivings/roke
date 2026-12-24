@@ -38,7 +38,7 @@ describe('isRequestNotice', () => {
     const others: RuntimeEvent[] = [
       turn.progress('session committed', { fromSeq: 1, toSeq: 2 }),
       host.progress('events dropped', { dropped: 3 }),
-      host.progress('ring reset', { from: 9, after: 2 }),
+      host.progress('ring reset', { from: 9, after: { numbering: 'n', seq: 2 } }),
       host.progress('request settled earlier', { requestId: 'r' }),
       turn.started(),
       turn.completed({ text: 'done' }),

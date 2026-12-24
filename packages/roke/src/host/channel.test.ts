@@ -2,10 +2,15 @@ import { describe, expect, test } from 'bun:test';
 import type { ProducerRef } from '../core/index.js';
 import { eventsFor } from '../core/index.js';
 import { createChannel, isStreamNotice, refusedListener } from './channel.js';
-import type { Channel, HostEvent, Listener, StreamNotice } from './channel.js';
+import type { Channel, HostCursor, HostEvent, Listener, StreamNotice } from './channel.js';
 import { collect } from '../runtime/stream/stream.fixtures.js';
 
 const AGENT: ProducerRef = { id: 'agent', kind: 'turn', name: 'agent' };
+
+/** A cursor under `'n'`, the numbering every channel here has unless its test names another. */
+function at(seq: number): HostCursor {
+  return { numbering: 'n', seq };
+}
 
 /** One turn: the root's start, `partials` events, and the root's end. */
 function publishTurn(channel: Channel, turn: number, partials: number): void {
@@ -44,17 +49,47 @@ function executionIdsOf(events: readonly HostEvent[], type: HostEvent['type']): 
   return events.filter(function (event) { return event.type === type; }).map(function (event) { return event.executionId; });
 }
 
+/** Each notice as the channel publishes it, read back through `isStreamNotice`'s narrowing. */
+async function publishedNotices(): Promise<(StreamNotice & HostEvent)[]> {
+  const full = createChannel('s', 'n', 'host');
+  const slow = full.listen(undefined, function () { });
+  publishTurn(full, 0, 1100);
+
+  for (let turn = 1; turn <= 100; ++turn) {
+    publishTurn(full, turn, 0);
+  }
+
+  const reset = full.listen(at(5000), function () { });
+
+  for (let i = 1; i < 256; ++i) {
+    full.listen(undefined, function () { });
+  }
+
+  const refused = full.listen(undefined, function () { });
+  full.closeAll();
+
+  const notices: (StreamNotice & HostEvent)[] = [];
+
+  for (const event of [...await collect(slow.events), ...await collect(reset.events), ...await collect(refused.events)]) {
+    if (isStreamNotice(event)) {
+      notices.push(event);
+    }
+  }
+
+  return notices;
+}
+
 describe('a host event\'s turn', () => {
   test('a turn\'s events carry the root execution id they are published with, a partial included, and a host-scope notice has no key', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const build = eventsFor('root-0', AGENT);
     const child = eventsFor('child-model', { id: 'model:child', kind: 'model', name: 'child', parentExecutionId: 'child' });
 
     channel.beginTurn();
     const turn = [build.started(), child.partial('words'), child.partial('more', { thinking: true }), build.completed('done')].map(function (event) { return channel.publish(event, 'root-0'); });
     const hostScope = channel.publish(eventsFor('host', { id: 'host', kind: 'host', name: 'host' }).progress('actor evicted'));
-    const replayed = await pull(channel.listen(turn[0]!.seq, function () { }), 3);
-    const [reset] = await pull(channel.listen(99, function () { }), 1);
+    const replayed = await pull(channel.listen(at(turn[0]!.seq), function () { }), 3);
+    const [reset] = await pull(channel.listen(at(99), function () { }), 1);
 
     expect(turn.map(function (event) { return event.rootExecutionId; })).toEqual(['root-0', 'root-0', 'root-0', 'root-0']);
     expect(replayed.map(function (event) { return event.rootExecutionId; })).toEqual(['root-0', 'root-0', 'root-0']);
@@ -64,9 +99,30 @@ describe('a host event\'s turn', () => {
   });
 });
 
+describe('an event\'s numbering', () => {
+  test('every event the channel stamps names it beside its seq, whichever way it is stamped', () => {
+    const channel = createChannel('s', 'n', 'host');
+    const build = eventsFor('root-0', AGENT);
+
+    for (const event of [build.partial('words'), build.partial('more', { thinking: true }), build.started()]) {
+      for (const rootExecutionId of [undefined, 'root-0']) {
+        expect(channel.publish(event, rootExecutionId)).toMatchObject({ numbering: 'n', seq: channel.head });
+        expect(channel.stamp(event, rootExecutionId)).toMatchObject({ numbering: 'n', seq: channel.head });
+      }
+    }
+  });
+
+  test('every stream notice names it', async () => {
+    const notices = await publishedNotices();
+
+    expect(notices.map(function (notice) { return notice.message; })).toEqual(['events dropped', 'subscription dropped', 'ring reset', 'subscription refused']);
+    expect(notices.map(function (notice) { return notice.numbering; })).toEqual(['n', 'n', 'n', 'n']);
+  });
+});
+
 describe('listener', () => {
   test('a listener that stops pulling is dropped after 128 root lifecycle events past its cap, leaves the channel, and holds no more', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     let detached = 0;
     const listener = channel.listen(undefined, function () { detached += 1; });
 
@@ -88,7 +144,7 @@ describe('listener', () => {
   });
 
   test('a listener that keeps pulling is never dropped, however many turns overflow its queue', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const listener = channel.listen(undefined, function () { });
 
     for (let turn = 0; turn < 200; ++turn) {
@@ -103,7 +159,7 @@ describe('listener', () => {
   });
 
   test('a listener that drains part of a full queue still gets the next turn\'s end', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const listener = channel.listen(undefined, function () { });
     const first = eventsFor('root-0', AGENT);
 
@@ -126,7 +182,7 @@ describe('listener', () => {
   });
 
   test('a sub-agent never takes the root\'s place: the parent\'s end is kept and the child\'s start is not reserved', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const listener = channel.listen(undefined, function () { });
     const parent = eventsFor('root-0', AGENT);
     const child = eventsFor('child', { id: 'child', kind: 'turn', name: 'child', parentExecutionId: 'root-0' });
@@ -157,7 +213,7 @@ describe('listener', () => {
   });
 
   test('a turn against a paused session keeps its lone terminal while the queue is full', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const listener = channel.listen(undefined, function () { });
 
     publishTurn(channel, 0, 1100);
@@ -172,7 +228,7 @@ describe('listener', () => {
   });
 
   test('a listener that joins mid-turn after only tool events still gets the parent\'s end', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const parent = eventsFor('root-0', AGENT);
     const tool = eventsFor('tool', { id: 'tool', kind: 'action', name: 'tool', parentExecutionId: 'root-0' });
 
@@ -198,7 +254,7 @@ describe('listener', () => {
   });
 
   test('a top-level progress event after a turn\'s end leaves the next turn\'s end kept', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const listener = channel.listen(undefined, function () { });
 
     publishTurn(channel, 0, 10);
@@ -213,7 +269,7 @@ describe('listener', () => {
   });
 
   test('return before the first pull detaches the listener', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     let detached = 0;
     const listener = channel.listen(undefined, function () { detached += 1; });
 
@@ -224,7 +280,7 @@ describe('listener', () => {
   });
 
   test('return while a pull waits detaches at once and ends that pull', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     let detached = 0;
     const listener = channel.listen(undefined, function () { detached += 1; });
     const waiting = listener.events.next();
@@ -237,7 +293,7 @@ describe('listener', () => {
   });
 
   test('concurrent next() pulls resolve in FIFO order for events and on close', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const listener = channel.listen(undefined, function () { });
     const build = eventsFor('root-0', AGENT);
 
@@ -258,7 +314,7 @@ describe('listener', () => {
   });
 
   test('a lagging subscriber that never drains to empty compacts its queue and releases consumed events', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const listener = channel.listen(undefined, function () { });
     const build = eventsFor('root-0', AGENT);
     channel.beginTurn();
@@ -295,15 +351,15 @@ describe('listener', () => {
 
 describe('replay', () => {
   /** What a listener that joins with `after` holds before any live event. */
-  async function replayed(channel: Channel, after: number): Promise<HostEvent[]> {
-    const listener = channel.listen(after, function () { });
+  async function replayed(channel: Channel, after: number | HostCursor): Promise<HostEvent[]> {
+    const listener = channel.listen(typeof after === 'number' ? at(after) : after, function () { });
     channel.closeAll();
 
     return collect(listener.events);
   }
 
   test('resizing a wrapped ring keeps the newest events in order and never revives discarded events', async () => {
-    const channel = createChannel('s', 'host', 0, 4);
+    const channel = createChannel('s', 'n', 'host', 0, 4);
     publishTurn(channel, 0, 5);
     channel.resizeReplay(2);
     expect((await replayed(channel, 5)).map((event) => event.seq)).toEqual([6, 7]);
@@ -316,7 +372,7 @@ describe('replay', () => {
   });
 
   test('growing a wrapped ring allows more events without losing its retained prefix', async () => {
-    const channel = createChannel('s', 'host', 0, 3);
+    const channel = createChannel('s', 'n', 'host', 0, 3);
     publishTurn(channel, 0, 3);
     channel.resizeReplay(4);
     channel.publish(eventsFor('root-0', AGENT).progress('more'));
@@ -325,9 +381,9 @@ describe('replay', () => {
   });
 
   test('zero replay clears history and continues delivering every event to live listeners', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     publishTurn(channel, 0, 2);
-    const listener = channel.listen(channel.head, () => {});
+    const listener = channel.listen(at(channel.head), () => {});
     channel.resizeReplay(0);
     const build = eventsFor('root-0', AGENT);
     const live = [channel.publish(build.partial('first')), channel.publish(build.completed('last'))];
@@ -342,7 +398,7 @@ describe('replay', () => {
   });
 
   test('a channel with a base issues `base + 1` first and reports its head', () => {
-    const channel = createChannel('s', 'host', 40);
+    const channel = createChannel('s', 'n', 'host', 40);
     expect(channel.head).toBe(40);
 
     channel.beginTurn();
@@ -356,25 +412,25 @@ describe('replay', () => {
   for (const base of [0, 100]) {
     describe(`at base ${base}`, () => {
       test('a cursor ahead of the head gets `ring reset` from the head, and nothing replayed', async () => {
-        const channel = createChannel('s', 'host', base);
+        const channel = createChannel('s', 'n', 'host', base);
         channel.beginTurn();
         channel.publish(eventsFor('root-0', AGENT).started());
 
         const events = await replayed(channel, base + 1000);
 
         expect(events).toHaveLength(1);
-        expect(events[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', seq: base + 1, details: { from: base + 1, after: base + 1000 } });
+        expect(events[0]).toMatchObject({ type: 'execution.progress', message: 'ring reset', seq: base + 1, details: { from: base + 1, after: at(base + 1000) } });
       });
 
       test('a cursor at the head gets no notice and no replay', async () => {
-        const channel = createChannel('s', 'host', base);
+        const channel = createChannel('s', 'n', 'host', base);
         publishTurn(channel, 0, 1);
 
         expect(await replayed(channel, base + 3)).toEqual([]);
       });
 
       test('a cursor at the base replays the whole ring with no notice', async () => {
-        const channel = createChannel('s', 'host', base);
+        const channel = createChannel('s', 'n', 'host', base);
         publishTurn(channel, 0, 1);
 
         const events = await replayed(channel, base);
@@ -384,7 +440,7 @@ describe('replay', () => {
       });
 
       test('a cursor inside the ring replays exactly the later events', async () => {
-        const channel = createChannel('s', 'host', base);
+        const channel = createChannel('s', 'n', 'host', base);
         publishTurn(channel, 0, 1);
 
         const events = await replayed(channel, base + 1);
@@ -394,23 +450,23 @@ describe('replay', () => {
       });
 
       test('a cursor below the ring\'s start gets `ring reset`', async () => {
-        const channel = createChannel('s', 'host', base);
+        const channel = createChannel('s', 'n', 'host', base);
         publishTurn(channel, 0, 1);
         publishTurn(channel, 1, 1);
 
         const events = await replayed(channel, base + 2);
 
         expect(events).toHaveLength(1);
-        expect(events[0]).toMatchObject({ message: 'ring reset', seq: base + 6, details: { from: base + 6, after: base + 2 } });
+        expect(events[0]).toMatchObject({ message: 'ring reset', seq: base + 6, details: { from: base + 6, after: at(base + 2) } });
       });
 
       test('an empty ring with a cursor that is not the head gets `ring reset`', async () => {
-        const channel = createChannel('s', 'host', base);
+        const channel = createChannel('s', 'n', 'host', base);
 
         const events = await replayed(channel, base + 5);
 
         expect(events).toHaveLength(1);
-        expect(events[0]).toMatchObject({ message: 'ring reset', seq: base, details: { from: base, after: base + 5 } });
+        expect(events[0]).toMatchObject({ message: 'ring reset', seq: base, details: { from: base, after: at(base + 5) } });
       });
     });
   }
@@ -431,7 +487,7 @@ describe('replay', () => {
     }
 
     test('a cursor inside the ring replays the later events in order through the head', async () => {
-      const channel = createChannel('s', 'host');
+      const channel = createChannel('s', 'n', 'host');
       publishTurn(channel, 0, PARTIALS);
 
       expect(seqs(await replayed(channel, 2000))).toEqual(range(2001, HEAD));
@@ -439,17 +495,17 @@ describe('replay', () => {
     });
 
     test('a cursor older than the oldest held event gets `ring reset`', async () => {
-      const channel = createChannel('s', 'host');
+      const channel = createChannel('s', 'n', 'host');
       publishTurn(channel, 0, PARTIALS);
 
       const events = await replayed(channel, OLDEST - 2);
 
       expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({ message: 'ring reset', seq: HEAD, details: { from: HEAD, after: OLDEST - 2 } });
+      expect(events[0]).toMatchObject({ message: 'ring reset', seq: HEAD, details: { from: HEAD, after: at(OLDEST - 2) } });
     });
 
     test('the next turn starts an empty ring that replays in order', async () => {
-      const channel = createChannel('s', 'host');
+      const channel = createChannel('s', 'n', 'host');
       publishTurn(channel, 0, PARTIALS);
       publishTurn(channel, 1, 3);
 
@@ -458,54 +514,70 @@ describe('replay', () => {
     });
   });
 
+  /** Two hosts' channels for one session, each with ten events in its ring. */
+  function twoHosts(): { a: Channel; b: Channel } {
+    const a = createChannel('s', 'n-a', 'host-a');
+    const b = createChannel('s', 'n-b', 'host-b');
+    publishTurn(a, 0, 8);
+    publishTurn(b, 0, 8);
+
+    return { a, b };
+  }
+
+  test('a cursor from another numbering gets `ring reset` and nothing replayed, though its seq is inside the ring', async () => {
+    const { b } = twoHosts();
+
+    const events = await replayed(b, { numbering: 'n-a', seq: 4 });
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ message: 'ring reset', numbering: 'n-b', seq: 10, details: { from: 10, after: { numbering: 'n-a', seq: 4 } } });
+  });
+
+  test('an event is a cursor, and the reset holds its pair alone', async () => {
+    const { a, b } = twoHosts();
+    const event = a.publish(eventsFor('root-0', AGENT).progress('more'));
+
+    expect(await replayed(a, event)).toEqual([]);
+
+    const [reset] = await replayed(b, event);
+
+    if (!reset || !isStreamNotice(reset) || reset.message !== 'ring reset') {
+      throw new Error('not a ring reset');
+    }
+
+    expect(reset.details.after).toStrictEqual({ numbering: 'n-a', seq: event.seq });
+  });
+
+  test.each([7, '7', null, { numbering: 'n', seq: 1.5 }, { numbering: 'n', seq: -1 }, { numbering: 'n', seq: Number.NaN }, { seq: 3 }])('%p, which is not a cursor, gets `ring reset`', async (value) => {
+    const channel = createChannel('s', 'n', 'host');
+    publishTurn(channel, 0, 8);
+    const listener = channel.listen(value as unknown as HostCursor, function () { });
+    channel.closeAll();
+
+    const events = await collect(listener.events);
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ message: 'ring reset', details: { from: 10, after: { numbering: '', seq: 0 } } });
+  });
+
   test('a cursor below the base of an empty channel gets `ring reset` from the base', async () => {
-    const channel = createChannel('s', 'host', 100);
+    const channel = createChannel('s', 'n', 'host', 100);
 
     const events = await replayed(channel, 5);
 
     expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ message: 'ring reset', seq: 100, details: { from: 100, after: 5 } });
+    expect(events[0]).toMatchObject({ message: 'ring reset', seq: 100, details: { from: 100, after: at(5) } });
   });
 });
 
 describe('isStreamNotice', () => {
-  /** Each notice as the channel publishes it, read back through `isStreamNotice`'s narrowing. */
-  async function published(): Promise<StreamNotice[]> {
-    const full = createChannel('s', 'host');
-    const slow = full.listen(undefined, function () { });
-    publishTurn(full, 0, 1100);
-
-    for (let turn = 1; turn <= 100; ++turn) {
-      publishTurn(full, turn, 0);
-    }
-
-    const reset = full.listen(5000, function () { });
-
-    for (let i = 1; i < 256; ++i) {
-      full.listen(undefined, function () { });
-    }
-
-    const refused = full.listen(undefined, function () { });
-    full.closeAll();
-
-    const notices: StreamNotice[] = [];
-
-    for (const event of [...await collect(slow.events), ...await collect(reset.events), ...await collect(refused.events)]) {
-      if (isStreamNotice(event)) {
-        notices.push(event);
-      }
-    }
-
-    return notices;
-  }
-
   // A switch over the narrowed union: each case reads its details as the type has them.
   function detailsOf(notice: StreamNotice): readonly number[] {
     switch (notice.message) {
       case 'events dropped':
         return [notice.details.dropped];
       case 'ring reset':
-        return [notice.details.from, notice.details.after];
+        return [notice.details.from, notice.details.after.seq];
       case 'subscription dropped':
         return [notice.details.queued];
       case 'subscription refused':
@@ -514,7 +586,7 @@ describe('isStreamNotice', () => {
   }
 
   test('narrows each notice the channel publishes, with its details typed', async () => {
-    const notices = await published();
+    const notices = await publishedNotices();
 
     expect(notices.map(function (notice) { return notice.message; })).toEqual(['events dropped', 'subscription dropped', 'ring reset', 'subscription refused']);
     // The queue holds the start and 1,023 partials; the gap's notice and 128 reserved events follow it.
@@ -523,7 +595,7 @@ describe('isStreamNotice', () => {
   });
 
   test('narrows the refusal of a session the log does not hold by its reason, to its code', async () => {
-    const [event] = await collect(refusedListener('s', 'host', 0, { reason: 'session unreadable', code: 'SESSION_NOT_FOUND' }).events);
+    const [event] = await collect(refusedListener('s', 'n', 'host', 0, { reason: 'session unreadable', code: 'SESSION_NOT_FOUND' }).events);
 
     if (!event || !isStreamNotice(event) || event.message !== 'subscription refused' || event.details.reason !== 'session unreadable') {
       throw new Error('not a refusal for an unreadable session');
@@ -536,7 +608,7 @@ describe('isStreamNotice', () => {
   test('rejects a model\'s, an action\'s or a turn\'s progress with the same message, and the host\'s other progress', () => {
     const others = [
       eventsFor('m', { id: 'model:m', kind: 'model', name: 'm' }).progress('events dropped', { dropped: 3 }),
-      eventsFor('t', { id: 'action:t', kind: 'action', name: 't' }).progress('ring reset', { from: 9, after: 2 }),
+      eventsFor('t', { id: 'action:t', kind: 'action', name: 't' }).progress('ring reset', { from: 9, after: at(2) }),
       eventsFor('x', AGENT).progress('subscription dropped', { queued: 1 }),
       eventsFor('host', { id: 'host', kind: 'host', name: 'host' }).progress('request admitted', { requestId: 'r', seq: 1, deliver: 'queue' }),
       eventsFor('host', { id: 'host', kind: 'host', name: 'host' }).progress('slot released'),
@@ -556,7 +628,7 @@ describe('isStreamNotice', () => {
 
   test('a refusal with another reason\'s details does not type', () => {
     // @ts-expect-error a `listener cap` refusal carries `listeners`, not `code`.
-    const refused = refusedListener('s', 'host', 0, { reason: 'listener cap', code: 'x' });
+    const refused = refusedListener('s', 'n', 'host', 0, { reason: 'listener cap', code: 'x' });
     refused.close();
 
     expect(refused).toBeDefined();
@@ -565,7 +637,7 @@ describe('isStreamNotice', () => {
 
 describe('channel circular replay binary search', () => {
   test('replays exact slices across ring wraparound, handles after === seq without scanning, and resets below oldest', async () => {
-    const channel = createChannel('s', 'host');
+    const channel = createChannel('s', 'n', 'host');
     const build = eventsFor('turn-1', AGENT);
 
     for (let i = 1; i <= 2100; ++i) {
@@ -573,36 +645,36 @@ describe('channel circular replay binary search', () => {
     }
 
     // Ring holds seq 53..2100 with physical wraparound between 2048 and 2049.
-    const atHead = channel.listen(2100, function () { });
+    const atHead = channel.listen(at(2100), function () { });
     atHead.close();
     expect(await collect(atHead.events)).toEqual([]);
 
-    const lastOne = channel.listen(2099, function () { });
+    const lastOne = channel.listen(at(2099), function () { });
     lastOne.close();
     expect((await collect(lastOne.events)).map(function (event) { return event.seq; })).toEqual([2100]);
 
-    const acrossWrap = channel.listen(2047, function () { });
+    const acrossWrap = channel.listen(at(2047), function () { });
     acrossWrap.close();
     const wrapSeqs = (await collect(acrossWrap.events)).map(function (event) { return event.seq; });
     expect(wrapSeqs).toHaveLength(53);
     expect(wrapSeqs[0]).toBe(2048);
     expect(wrapSeqs[wrapSeqs.length - 1]).toBe(2100);
 
-    const fromOldest = channel.listen(52, function () { });
+    const fromOldest = channel.listen(at(52), function () { });
     fromOldest.close();
     const oldestSeqs = (await collect(fromOldest.events)).map(function (event) { return event.seq; });
     expect(oldestSeqs).toHaveLength(2048);
     expect(oldestSeqs[0]).toBe(53);
     expect(oldestSeqs[oldestSeqs.length - 1]).toBe(2100);
 
-    const evicted = channel.listen(51, function () { });
+    const evicted = channel.listen(at(51), function () { });
     evicted.close();
     const [reset] = await collect(evicted.events);
     expect(reset && isStreamNotice(reset) && reset.message).toBe('ring reset');
 
     // A stamped-only event creates a seq gap at the tail without entering the ring.
     channel.stamp(build.partial('stamped-only'), 'turn-1');
-    const afterGap = channel.listen(2100, function () { });
+    const afterGap = channel.listen(at(2100), function () { });
     afterGap.close();
     expect(await collect(afterGap.events)).toEqual([]);
   });

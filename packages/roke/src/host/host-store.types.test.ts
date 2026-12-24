@@ -49,6 +49,8 @@ describe('Host, by type', () => {
     function typed(host: Host): void {
       host.send('s', { input: 'hi' });
       host.subscribe('s');
+      host.subscribe('s', { after: { numbering: 'n', seq: 0 } });
+      // @ts-expect-error a bare seq is not a cursor
       host.subscribe('s', { after: 0 });
       void host.stop('s');
       void host.stop('s', { reason: 'r' });

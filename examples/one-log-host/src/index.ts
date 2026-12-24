@@ -45,19 +45,24 @@ for (const id of [a, b, c]) {
 
 console.log(`\nstreaming a turn on ${a}; each model call is a window over the spine (window applied selected/of):`);
 const streamed = host.send(a, { input: 'Add a day in Sintra.' });
-let lastSeq = 0;
+let last: HostEvent | undefined;
 
 for await (const event of streamed.events) {
-  lastSeq = event.seq;
+  last = event;
   console.log(`  ${describe(event)}`);
 }
 
 console.log(`  result: "${(await streamed.result).text}"`);
 
+if (!last) {
+  throw new Error('the turn streamed no event');
+}
+
+const { numbering, seq: lastSeq } = last;
 console.log(`\nsubscribe with after=${lastSeq - 3}: three events replayed from the ring, then live ones from the next turn:`);
 const replayed: string[] = [];
 const subscription = (async function () {
-  for await (const event of host.subscribe(a, { after: lastSeq - 3 })) {
+  for await (const event of host.subscribe(a, { after: { numbering, seq: lastSeq - 3 } })) {
     replayed.push(`${describe(event)}${event.seq <= lastSeq ? '  (replayed)' : ''}`);
 
     if (event.seq > lastSeq && event.type === 'execution.completed' && event.producer.kind === 'turn') {

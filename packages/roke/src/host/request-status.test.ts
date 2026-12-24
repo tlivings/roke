@@ -16,7 +16,7 @@ let nextSeq = 0;
 function onChannel(event: RuntimeEvent): HostEvent {
   nextSeq += 1;
 
-  return { ...event, sessionId: 's', seq: nextSeq };
+  return { ...event, sessionId: 's', numbering: 'n', seq: nextSeq };
 }
 
 function fromHost(message: string, details?: Record<string, unknown>): HostEvent {

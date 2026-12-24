@@ -18,6 +18,6 @@ export { createHost } from './host.js';
 export type { Admission, Host, HostStore, HostPolicy, SlotOwned, SlotOwnership, HostStats, Recovered, ReplayMetadataProvider, SlotReleased, Stopped, Turn, CreateHostOptions } from './host.js';
 export type { TurnInput } from './turn.js';
 export { isStreamNotice } from './channel.js';
-export type { HostEvent, StreamNotice, StreamNoticeDetails } from './channel.js';
+export type { HostCursor, HostEvent, StreamNotice, StreamNoticeDetails } from './channel.js';
 export { foldRequestView, seedRequestView } from './request-status.js';
 export type { RequestStatus, RequestView, RequestViewChange } from './request-status.js';
