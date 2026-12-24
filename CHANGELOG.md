@@ -34,9 +34,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refuses it and says what to do.
 - `SLOT_SCHEMA_MISMATCH` says to keep the slot file and open it with a release that reads it. It said
   to delete the file, which discards the sessions in it.
-
-### Changed
-
 - **Breaking:** a reconnect cursor names the host that issued it. Every `HostEvent` carries
   `numbering` beside `seq`, `host.subscribe`'s `after` takes a `HostCursor`
   (`{ numbering, seq }`, or the last event itself) and no longer a number, and `ring reset`'s
