@@ -1300,7 +1300,9 @@ transactions, a write that read the epoch before another process committed could
 stale WAL snapshot and failed `SQLITE_BUSY_SNAPSHOT` at once without waiting on `busy_timeout`,
 surfacing `database is locked` instead of finishing or fencing. Both drivers are synchronous, so
 the wait blocks every session the process serves; 250 ms covers an open and a claim on a loaded
-machine and keeps the stall short.
+machine and keeps the stall short. The wait polls and is not fair: a process that opens and closes
+the file in a tight loop can retake the lock at every poll until another's wait runs out. A host opens
+a slot once and holds it, so nothing in the kernel does this.
 
 **Rejected.** A chain of ancestors: one parent link accepts the only safe cursors, and a cursor from
 two restores back gets a conservative reset. A fence checked only against the pointer: it fenced

@@ -7,11 +7,44 @@ import { sqliteStore } from './sqlite-store.js';
 
 const CHILD = join(import.meta.dir, 'slot-concurrent-open.fixtures.ts');
 
-/** Enough opens that two processes meet on the file's lock without a wait. */
+/** Enough rounds that, with no wait, two processes starting each one together fail on the file's lock. */
 const ROUNDS = 200;
 
-function spawnChild(dir: string, mode: 'open' | 'write' | 'fresh' = 'open', rounds = ROUNDS) {
-  return Bun.spawn(['bun', 'run', CHILD, dir, String(rounds), mode], { stdout: mode === 'write' ? 'pipe' : 'ignore', stderr: 'pipe' });
+function spawnChild(dir: string, mode: 'open' | 'write' | 'fresh', rounds: number, onReady: () => void) {
+  return Bun.spawn(['bun', 'run', CHILD, dir, String(rounds), mode], { stdout: mode === 'write' ? 'pipe' : 'ignore', stderr: 'pipe', ipc: onReady });
+}
+
+/** Two children that start each round together. One that exits no longer holds the other back. */
+function spawnPair(dir: string, mode: 'open' | 'write' | 'fresh', rounds = ROUNDS): ReturnType<typeof spawnChild>[] {
+  const waiting = new Set<number>();
+  const exited = new Set<number>();
+
+  function startRound(): void {
+    if (waiting.size + exited.size < children.length) {
+      return;
+    }
+
+    for (const index of waiting) {
+      children[index]!.send('go');
+    }
+
+    waiting.clear();
+  }
+
+  const children = [0, 1].map((index) => spawnChild(dir, mode, rounds, () => {
+    waiting.add(index);
+    startRound();
+  }));
+
+  for (const [index, child] of children.entries()) {
+    void child.exited.then(() => {
+      waiting.delete(index);
+      exited.add(index);
+      startRound();
+    });
+  }
+
+  return children;
 }
 
 async function outcomeOf(child: ReturnType<typeof spawnChild>): Promise<{ code: number | null; stdout: string; stderr: string }> {
@@ -27,7 +60,7 @@ async function outcomeOf(child: ReturnType<typeof spawnChild>): Promise<{ code: 
 describe('two processes over one slot file', () => {
   test('open and write it at once without either failing on the lock', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'roke-concurrent-open-'));
-    const children = [spawnChild(dir), spawnChild(dir)];
+    const children = spawnPair(dir, 'open');
 
     try {
       const results = await Promise.all(children.map(outcomeOf));
@@ -48,7 +81,7 @@ describe('two processes over one slot file', () => {
 
   test('write concurrently and refuse only as a slot fence with distinct epochs', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'roke-concurrent-write-'));
-    const children = [spawnChild(dir, 'write'), spawnChild(dir, 'write')];
+    const children = spawnPair(dir, 'write');
 
     try {
       const results = await Promise.all(children.map(outcomeOf));
@@ -74,7 +107,7 @@ describe('two processes over one slot file', () => {
   test('initialize many fresh slot files at once without a false schema mismatch', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'roke-concurrent-fresh-'));
     const slots = 50;
-    const children = [spawnChild(dir, 'fresh', slots), spawnChild(dir, 'fresh', slots)];
+    const children = spawnPair(dir, 'fresh', slots);
 
     try {
       const results = await Promise.all(children.map(outcomeOf));
