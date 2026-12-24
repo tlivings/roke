@@ -69,7 +69,7 @@ async function* chat(call) {
 
   return { message: { role: 'assistant', content: [{ type: 'text', text: 'Lisbon has trams.' }] }, stopReason: 'end_turn', usage };
 }
-const model = chatModel({ provider: chatProvider({ modelId: 'node-smoke', streamChat: chat }), prompt: { identity: 'Test.', instructions: 'Answer.' } });
+const model = chatModel({ provider: chatProvider({ modelId: 'node-smoke', streamChat: chat }), system: 'Answer.' });
 const lookup = createExecutable({ name: 'lookup', kind: 'action', description: 'Look up a topic.', schema: z.object({ topic: z.string() }), execute: () => 'Lisbon trams climb the hills of Alfama.' });
 
 const root = mkdtempSync(join(tmpdir(), 'roke-node-smoke-'));
@@ -116,7 +116,7 @@ if (failures.length > 0) {
 console.log(`node smoke (${process.version}): ${entries.length} entry points load; a turn, search, image, restore, the change feed and a host over memoryStore run`);
 
 // The shipped conformance suites take their runner, so they run under node:test too; a failing case sets the exit code.
-const { describe, it } = await import('node:test');
+const { after, describe, it } = await import('node:test');
 const { modelConformance } = await import(pathToFileURL(join(dist, 'loop/model.conformance.js')).href);
 const { recordStoreConformance } = await import(pathToFileURL(join(dist, 'session/record-store.conformance.js')).href);
 const { hostConformance } = await import(pathToFileURL(join(dist, 'host/host.conformance.js')).href);
@@ -132,3 +132,17 @@ modelConformance({ describe, it }, 'a scripted model under node:test', {
 });
 recordStoreConformance({ describe, it }, 'memoryStore under node:test', () => memoryStore(), { search: true });
 hostConformance({ describe, it }, 'memoryStore under node:test', () => memoryStore());
+
+// A directory per store, not `:memory:`: a host's close closes the store, and an in-memory slot does not outlive its handle.
+const slotRoot = mkdtempSync(join(tmpdir(), 'roke-node-conformance-'));
+let slotStores = 0;
+
+function slotFileStore(slots) {
+  slotStores += 1;
+
+  return sqliteStore({ dir: join(slotRoot, String(slotStores)), slots });
+}
+
+after(() => rmSync(slotRoot, { recursive: true, force: true }));
+recordStoreConformance({ describe, it }, 'sqliteStore over slot files under node:test', () => slotFileStore(4), { search: true });
+hostConformance({ describe, it }, 'sqliteStore over slot files under node:test', () => slotFileStore(1));

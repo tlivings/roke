@@ -105,7 +105,9 @@ Beyond each module's unit suite:
   a cursor (`examples/one-log-host/src/memory.crash.test.ts`, run by `bun run test:examples`).
 - A store built elsewhere proves itself with `recordStoreConformance`, and served by the host with
   `hostConformance` (`packages/roke/src/host/host.conformance.ts`, run over `memoryStore`,
-  `sqliteStore` and a leasing store); a model proves itself with `modelConformance`.
+  `sqliteStore` and a leasing store); a model proves itself with `modelConformance`. The built
+  package runs all three suites under Node, the store and host ones over `memoryStore` and over
+  `sqliteStore` slot files (`scripts/node-smoke.mjs`).
 
 ## Conduct and security
 
